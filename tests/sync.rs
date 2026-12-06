@@ -514,3 +514,27 @@ async fn a_download_that_keeps_failing_stays_pending_without_new_events() {
     let sink = FileSink::open(dir.path()).await.unwrap();
     assert_eq!(sink.index().pending_media().await.unwrap(), vec![(CHAT, 2)]);
 }
+
+#[tokio::test]
+async fn a_chat_that_cannot_be_read_is_skipped_and_the_others_still_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut api = FakeApi::default()
+        .with_chat(CHAT, "Kicked out", 5)
+        .with_chat(OTHER, "Fine", 5);
+    api.history_failures
+        .insert(1, SourceError::ChatUnavailable("CHANNEL_PRIVATE".into()));
+    let (summary, source) = backfill(dir.path(), api).await;
+
+    assert_eq!(summary.written, 5);
+    let events = read_all(dir.path());
+    assert!(msg_ids_in(&events, CHAT).is_empty());
+    assert_eq!(msg_ids_in(&events, OTHER), range(5));
+    assert_eq!(source.stats().skipped_chats, 1);
+    // No checkpoint is invented for the skipped chat, so a later run tries it again.
+    assert!(
+        CheckpointStore::load(checkpoint_path(dir.path()))
+            .unwrap()
+            .get(CHAT)
+            .is_none()
+    );
+}

@@ -68,6 +68,8 @@ struct Walk {
 /// Counters worth reporting at the end of a run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stats {
+    /// Chats skipped because Telegram refused access to them.
+    pub skipped_chats: u64,
     /// Message ids in a delete that matched no known chat.
     pub unresolved_deletes: u64,
     pub live_events: u64,
@@ -272,10 +274,20 @@ impl<A: TelegramApi> ChatSource<A> {
         };
 
         self.pacer.wait().await;
-        let mut msgs = self
+        let mut msgs = match self
             .api
             .history(walk.chat_id, walk.cursor, self.batch_size)
-            .await?;
+            .await
+        {
+            Ok(msgs) => msgs,
+            Err(SourceError::ChatUnavailable(reason)) => {
+                tracing::warn!(chat_id = walk.chat_id, %reason, "skipping unavailable chat");
+                self.stats.skipped_chats += 1;
+                self.walk = None;
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
         // Newest first, whatever the API did.
         msgs.sort_by_key(|m| std::cmp::Reverse(m.msg_id));
 

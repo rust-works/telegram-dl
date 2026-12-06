@@ -36,7 +36,7 @@ impl Classify for SourceError {
                 ErrorClass::FloodWait(Duration::from_secs(*seconds))
             }
             SourceError::Transient(_) => ErrorClass::Transient,
-            SourceError::Fatal(_) => ErrorClass::Fatal,
+            SourceError::Fatal(_) | SourceError::ChatUnavailable(_) => ErrorClass::Fatal,
         }
     }
 }

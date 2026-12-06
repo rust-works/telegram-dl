@@ -23,6 +23,10 @@ pub enum SourceError {
     /// Not worth retrying (bad credentials, unauthorised, programming error).
     #[error("fatal error: {0}")]
     Fatal(String),
+    /// This one chat cannot be read (kicked from a channel, chat deleted). The
+    /// source skips the chat and carries on with the others.
+    #[error("chat unavailable: {0}")]
+    ChatUnavailable(String),
 }
 
 /// One unit of progress: events plus the checkpoint state that becomes true
