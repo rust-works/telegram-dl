@@ -11,6 +11,7 @@
 pub mod backoff;
 pub mod event;
 pub mod index;
+pub mod media;
 pub mod pipeline;
 pub mod sink;
 pub mod source;
