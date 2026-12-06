@@ -148,35 +148,72 @@ impl<J: Jitter> Retrier<J> {
         E: Classify + Display,
         F: AsyncFnMut() -> Result<T, E>,
     {
-        let mut transient = 0u32;
-        let mut floods = 0u32;
+        let mut attempts = self.attempts();
         loop {
-            let err = match op().await {
+            match op().await {
                 Ok(value) => return Ok(value),
-                Err(e) => e,
-            };
-            match err.class() {
-                ErrorClass::Fatal => return Err(err),
-                ErrorClass::FloodWait(asked) => {
-                    floods += 1;
-                    if asked > self.policy.max_flood_wait || floods > self.policy.max_flood_waits {
-                        tracing::error!(%err, ?asked, "giving up on flood wait");
-                        return Err(err);
-                    }
-                    let delay = self.policy.flood_delay(asked, &mut self.jitter);
-                    tracing::warn!(%err, ?delay, "rate limited; sleeping");
-                    tokio::time::sleep(delay).await;
+                Err(err) => attempts.failed(err).await?,
+            }
+        }
+    }
+
+    /// Start counting the attempts of one operation, for callers that cannot
+    /// express the operation as a closure (for example, because it borrows
+    /// something mutably or must stay `Send`).
+    ///
+    /// ```ignore
+    /// let mut attempts = retrier.attempts();
+    /// let value = loop {
+    ///     match fetch().await {
+    ///         Ok(v) => break v,
+    ///         Err(e) => attempts.failed(e).await?, // sleeps, or returns the error
+    ///     }
+    /// };
+    /// ```
+    pub fn attempts(&mut self) -> Attempts<'_, J> {
+        Attempts {
+            retrier: self,
+            transient: 0,
+            floods: 0,
+        }
+    }
+}
+
+/// The retry state of one operation. See [`Retrier::attempts`].
+pub struct Attempts<'a, J> {
+    retrier: &'a mut Retrier<J>,
+    transient: u32,
+    floods: u32,
+}
+
+impl<J: Jitter> Attempts<'_, J> {
+    /// Record a failure. Sleeps and returns `Ok(())` if the operation should be
+    /// retried; returns the error back if the policy gives up.
+    pub async fn failed<E: Classify + Display>(&mut self, err: E) -> Result<(), E> {
+        let policy = &self.retrier.policy;
+        match err.class() {
+            ErrorClass::Fatal => Err(err),
+            ErrorClass::FloodWait(asked) => {
+                self.floods += 1;
+                if asked > policy.max_flood_wait || self.floods > policy.max_flood_waits {
+                    tracing::error!(%err, ?asked, "giving up on flood wait");
+                    return Err(err);
                 }
-                ErrorClass::Transient => {
-                    transient += 1;
-                    if transient >= self.policy.max_attempts {
-                        tracing::error!(%err, attempts = transient, "giving up");
-                        return Err(err);
-                    }
-                    let delay = self.policy.transient_delay(transient, &mut self.jitter);
-                    tracing::warn!(%err, ?delay, attempt = transient, "transient error; retrying");
-                    tokio::time::sleep(delay).await;
+                let delay = policy.flood_delay(asked, &mut self.retrier.jitter);
+                tracing::warn!(%err, ?delay, "rate limited; sleeping");
+                tokio::time::sleep(delay).await;
+                Ok(())
+            }
+            ErrorClass::Transient => {
+                self.transient += 1;
+                if self.transient >= policy.max_attempts {
+                    tracing::error!(%err, attempts = self.transient, "giving up");
+                    return Err(err);
                 }
+                let delay = policy.transient_delay(self.transient, &mut self.retrier.jitter);
+                tracing::warn!(%err, ?delay, attempt = self.transient, "transient error; retrying");
+                tokio::time::sleep(delay).await;
+                Ok(())
             }
         }
     }
@@ -406,6 +443,26 @@ mod tests {
         // Two floods then one transient fits, because max_attempts only counts the transient one.
         let script = failing(vec![flood(1), flood(1), SourceError::Transient("x".into())]);
         assert_eq!(retrier.run(|| attempt(&script)).await.unwrap(), "done");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_attempts_guard_works_without_a_closure() {
+        let mut retrier = Retrier::with_jitter(RetryPolicy::default(), FixedJitter(0.0));
+        let script = failing(vec![flood(5), SourceError::Transient("x".into())]);
+        let mut attempts = retrier.attempts();
+        let start = Instant::now();
+        let value = loop {
+            match attempt(&script).await {
+                Ok(v) => break v,
+                Err(e) => attempts.failed(e).await.unwrap(),
+            }
+        };
+        assert_eq!(value, "done");
+        assert!(start.elapsed() >= secs(5));
+
+        let mut attempts = retrier.attempts();
+        let fatal = attempts.failed(SourceError::Fatal("no".into())).await;
+        assert_eq!(fatal, Err(SourceError::Fatal("no".into())));
     }
 
     #[tokio::test(start_paused = true)]

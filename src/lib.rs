@@ -16,6 +16,7 @@ pub mod pipeline;
 pub mod sink;
 pub mod source;
 pub mod state;
+pub mod telegram;
 pub mod testing;
 
 pub use event::Event;

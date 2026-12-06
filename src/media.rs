@@ -183,7 +183,13 @@ impl MediaStore {
 
         loop {
             pacer.wait().await;
-            let next = retrier.run(async || source.next_chunk().await).await?;
+            let mut attempts = retrier.attempts();
+            let next = loop {
+                match source.next_chunk().await {
+                    Ok(next) => break next,
+                    Err(e) => attempts.failed(e).await?,
+                }
+            };
             match next {
                 Some(bytes) => file.write_all(&bytes)?,
                 None => break,
