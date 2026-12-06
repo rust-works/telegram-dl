@@ -2,6 +2,10 @@
 
 use crate::event::Event;
 
+pub mod file;
+
+pub use file::FileSink;
+
 #[derive(Debug, thiserror::Error)]
 pub enum SinkError {
     #[error("I/O error: {0}")]
