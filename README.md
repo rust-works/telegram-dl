@@ -164,6 +164,34 @@ file chunks have their own, separate budget.
 - Live updates are written one per batch, each with an fsync, which is fine for personal
   chats and unnecessary for firehose channels.
 
+## Known risks in the Telegram layer
+
+An independent read of the `grammers` adapter against the library's source found these.
+They are real but could not be fixed or verified without a live account, so treat them as
+the first things to check when you try it:
+
+- **Update state can run ahead of what was written.** After a long offline period Telegram
+  returns many updates at once; the library records the final position before they have all
+  been handed over. A kill part-way through that burst can lose the edits and deletes that
+  had not been processed yet. Fixing it means tracking the update position per update
+  instead of using the library's `sync_update_state`.
+- **`backfill` moves Telegram's saved per-channel update position forward** (listing dialogs
+  does this inside the library). Offline edits and deletes in channels and supergroups are
+  only captured by `run` sessions that were already following. Prefer `run` for chats where
+  edits and deletes matter.
+- **First `run` replays everything since login.** The login stores an update position, so
+  the first live phase asks for all updates since then, downloading attachments as it goes.
+- **A per-channel difference error can end the live phase** (`CHANNEL_INVALID`,
+  `PERSISTENT_TIMESTAMP_INVALID`) and recur on restart.
+- **Listing dialogs can panic inside the library** for a dialog whose peer has no access
+  hash (for example some deleted accounts).
+- **Edited media keeps its old file name**, `media/<chat>/<msg>-<name>`: a photo replaced in
+  an edit is not downloaded again, and a document that changed size is overwritten, so an
+  older event's `sha256` no longer matches the file on disk.
+- **Forum topics:** `reply_to_msg_id` may hold the topic id for ordinary messages in a forum
+  supergroup, and cross-chat replies are attributed to the wrong chat.
+- Service messages are recorded with empty text and cannot be told apart from empty messages.
+
 ## Testing
 
 ```bash
