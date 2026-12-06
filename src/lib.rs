@@ -8,6 +8,7 @@
 //!   tests); [`sink`] consumes them.
 //! * [`state`] holds per-chat checkpoints and the `(chat_id, msg_id)` index.
 
+pub mod backoff;
 pub mod event;
 pub mod index;
 pub mod sink;
