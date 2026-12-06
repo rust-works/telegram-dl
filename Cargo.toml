@@ -10,6 +10,10 @@ keywords = ["telegram", "archive", "backup", "mtproto"]
 categories = ["command-line-utilities"]
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
 
 [lints.rust]
 unsafe_code = "forbid"
