@@ -9,6 +9,8 @@
 //! * [`state`] holds per-chat checkpoints and the `(chat_id, msg_id)` index.
 
 pub mod backoff;
+pub mod cli;
+pub mod config;
 pub mod event;
 pub mod index;
 pub mod media;
@@ -16,6 +18,7 @@ pub mod pipeline;
 pub mod sink;
 pub mod source;
 pub mod state;
+pub mod status;
 pub mod telegram;
 pub mod testing;
 

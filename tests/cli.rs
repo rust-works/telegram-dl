@@ -1,0 +1,138 @@
+//! Runs the real binary for the commands that need no network.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use telegram_dl::sink::{FileSink, Sink};
+use telegram_dl::state::{ChatCheckpoint, CheckpointStore};
+use telegram_dl::testing::{delete_event, edit_event, message_event};
+
+fn bin(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_telegram-dl"));
+    cmd.env("HOME", home)
+        .env_remove("TELEGRAM_API_ID")
+        .env_remove("TELEGRAM_API_HASH")
+        .env_remove("TELEGRAM_DL_CONFIG")
+        .env_remove("RUST_LOG")
+        .current_dir(home);
+    cmd
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn run(cmd: &mut Command) -> Output {
+    cmd.output().expect("the binary runs")
+}
+
+#[test]
+fn help_lists_every_command_and_the_terms_of_service_warning() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run(bin(home.path()).arg("--help"));
+    assert!(out.status.success());
+    let help = text(&out.stdout);
+    for command in ["login", "chats", "backfill", "run", "status"] {
+        assert!(help.contains(command), "missing {command}:\n{help}");
+    }
+    assert!(help.contains("terms of service"));
+}
+
+#[tokio::test]
+async fn status_reports_an_archive_without_touching_the_network() {
+    let home = tempfile::tempdir().unwrap();
+    let archive = home.path().join("archive");
+    let mut sink = FileSink::open(&archive).await.unwrap();
+    sink.write(&[
+        message_event(7, 1),
+        message_event(7, 2),
+        edit_event(7, 2, 500),
+        delete_event(7, &[1]),
+    ])
+    .await
+    .unwrap();
+    sink.flush().await.unwrap();
+    let mut store = CheckpointStore::load(archive.join("state/checkpoint.json")).unwrap();
+    store.apply(&[(
+        7,
+        ChatCheckpoint {
+            oldest_msg_id: Some(1),
+            newest_msg_id: Some(2),
+            backfill_complete: true,
+            catch_up: None,
+        },
+    )]);
+    store.save().unwrap();
+    drop(sink);
+
+    let out = run(bin(home.path()).args(["status", "--out"]).arg(&archive));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let report = text(&out.stdout);
+    assert!(report.contains("Chat 7"), "{report}");
+    assert!(report.contains("complete, ids 1..2"), "{report}");
+    assert!(
+        report.contains("2 messages, 1 edits, 1 deletes"),
+        "{report}"
+    );
+}
+
+#[test]
+fn status_on_a_missing_archive_fails_with_a_clear_message_and_creates_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let missing = home.path().join("nope");
+    let out = run(bin(home.path()).args(["status", "--out"]).arg(&missing));
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("no archive found"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(!missing.exists());
+}
+
+#[test]
+fn commands_that_need_telegram_explain_missing_credentials() {
+    let home = tempfile::tempdir().unwrap();
+    for command in ["login", "chats", "backfill", "run"] {
+        let out = run(bin(home.path()).arg(command));
+        assert!(!out.status.success(), "{command}");
+        let err = text(&out.stderr);
+        assert!(
+            err.contains("no Telegram credentials found"),
+            "{command}: {err}"
+        );
+        assert!(err.contains("TELEGRAM_API_ID"), "{command}: {err}");
+        // Nothing sensitive or half-made is left behind.
+        assert!(!home.path().join(".telegram").exists(), "{command}");
+    }
+}
+
+#[test]
+fn a_bad_config_file_is_reported_with_its_name() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("telegram-dl.toml"),
+        "[attachments]\nmax_sise = 1\n",
+    )
+    .unwrap();
+    let out = run(bin(home.path()).arg("status"));
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("telegram-dl.toml") && err.contains("max_sise"),
+        "{err}"
+    );
+}
+
+#[test]
+fn credentials_in_the_environment_are_validated_before_any_connection() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run(bin(home.path())
+        .env("TELEGRAM_API_ID", "12345")
+        .env("TELEGRAM_API_HASH", "not-a-hash")
+        .arg("chats"));
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    assert!(err.contains("32 hexadecimal"), "{err}");
+    assert!(!err.contains("not-a-hash"), "the value must not be echoed");
+}

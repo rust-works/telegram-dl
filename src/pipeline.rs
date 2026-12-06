@@ -86,11 +86,13 @@ impl<S: Source, K: Sink, J: Jitter> Pipeline<S, K, J> {
             summary.batches += 1;
             summary.written += report.written as u64;
             summary.duplicates += report.duplicates as u64;
-            tracing::debug!(
-                written = report.written,
-                duplicates = report.duplicates,
-                "batch committed"
-            );
+            if report.written > 0 {
+                tracing::info!(
+                    written = report.written,
+                    duplicates = report.duplicates,
+                    "batch committed"
+                );
+            }
         }
     }
 }
