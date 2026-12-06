@@ -343,7 +343,7 @@ impl<A: TelegramApi> ChatSource<A> {
 
         self.walk = next_walk;
         msgs.reverse(); // oldest first within the batch
-        let events: Vec<Event> = msgs.into_iter().map(Event::Message).collect();
+        let events: Vec<Event> = msgs.into_iter().map(plain_message).collect();
         if events.is_empty() && before.as_ref() == Some(&cp) {
             return Ok(None);
         }
@@ -388,6 +388,7 @@ impl<A: TelegramApi> ChatSource<A> {
                     return Ok(None);
                 }
                 let (chat_id, msg_id) = (m.chat_id, m.msg_id);
+                let m = without_edit_date(m);
                 let mut checkpoints = Vec::new();
                 // Telegram delivers live updates in order and without gaps, so a
                 // message above the covered span extends it, but only once any
@@ -459,6 +460,18 @@ impl<A: TelegramApi> ChatSource<A> {
             }
         }
     }
+}
+
+/// A `message` event. History includes an edit date for every message that was
+/// ever edited, but only an `edit` event may carry one, so it is dropped here:
+/// a back-fill records the current text, and edits are recorded when seen live.
+fn plain_message(message: crate::event::Message) -> Event {
+    Event::Message(without_edit_date(message))
+}
+
+fn without_edit_date(mut message: crate::event::Message) -> crate::event::Message {
+    message.edit_date = None;
+    message
 }
 
 fn delete_event(chat_id: i64, msg_ids: Vec<i32>) -> Event {

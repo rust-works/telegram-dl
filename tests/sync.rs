@@ -538,3 +538,39 @@ async fn a_chat_that_cannot_be_read_is_skipped_and_the_others_still_complete() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn history_that_includes_previously_edited_messages_is_written_as_plain_messages() {
+    // Real history carries an edit date on every message that was ever edited. A
+    // `message` event must not (only an `edit` does), and the sink rejects it otherwise.
+    let dir = tempfile::tempdir().unwrap();
+    let mut api = FakeApi::default().with_chat(CHAT, "Friends", 3);
+    api.history
+        .get_mut(&CHAT)
+        .unwrap()
+        .get_mut(&2)
+        .unwrap()
+        .edit_date = Some(telegram_dl::testing::ts(777));
+    let (summary, _) = backfill(dir.path(), api).await;
+
+    assert_eq!(summary.written, 3);
+    let events = read_all(dir.path());
+    assert_eq!(msg_ids_in(&events, CHAT), range(3));
+    assert!(
+        events
+            .iter()
+            .all(|e| matches!(e, Event::Message(m) if m.edit_date.is_none()))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_live_new_message_carrying_an_edit_date_is_still_a_plain_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut live = message(CHAT, 2);
+    live.edit_date = Some(telegram_dl::testing::ts(5));
+    let api = FakeApi::default()
+        .with_chat(CHAT, "Friends", 1)
+        .with_updates([LiveUpdate::New(live)]);
+    follow(dir.path(), api).await;
+    assert_eq!(msg_ids_in(&read_all(dir.path()), CHAT), range(2));
+}
