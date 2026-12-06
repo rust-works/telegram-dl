@@ -1,0 +1,30 @@
+# Build output
+/target/
+
+# Secrets and sessions. A session file grants full access to a Telegram account.
+*.session
+*.session-journal
+*.session-wal
+*.session-shm
+session.sqlite*
+.telegram/
+.env
+.env.*
+
+# Local config (may contain api_id / api_hash). Commit only the .example file.
+/telegram-dl.toml
+/config.toml
+
+# Archive output: real chat data must never be committed.
+/out/
+/output/
+/chats/
+/media/
+/state/
+/data/
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
