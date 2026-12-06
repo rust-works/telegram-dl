@@ -7,7 +7,6 @@
 //!   is returned at once.
 
 use std::fmt::Display;
-use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -144,11 +143,10 @@ impl<J: Jitter> Retrier<J> {
 
     /// Run `op`, retrying according to the class of its errors. Returns the last
     /// error once the policy gives up.
-    pub async fn run<T, E, F, Fut>(&mut self, mut op: F) -> Result<T, E>
+    pub async fn run<T, E, F>(&mut self, mut op: F) -> Result<T, E>
     where
         E: Classify + Display,
-        F: FnMut() -> Fut,
-        Fut: Future<Output = Result<T, E>>,
+        F: AsyncFnMut() -> Result<T, E>,
     {
         let mut transient = 0u32;
         let mut floods = 0u32;

@@ -137,3 +137,70 @@ impl Sink for MemorySink {
         Ok(())
     }
 }
+
+/// Where a [`CrashingSink`] dies. `batch` counts from 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Crash {
+    /// Part-way through the `batch`th write: half the events are written first.
+    DuringWrite { batch: usize },
+    /// At the `batch`th flush, before anything is made durable.
+    BeforeFlush { batch: usize },
+    /// Right after the `batch`th flush succeeded, before the checkpoint is saved.
+    AfterFlush { batch: usize },
+}
+
+/// Wraps a sink and simulates the process dying at a chosen point. The caller
+/// then drops it and reopens the real sink on the same directory, as a restart
+/// would.
+pub struct CrashingSink<K> {
+    pub inner: K,
+    crash: Option<Crash>,
+    writes: usize,
+    flushes: usize,
+}
+
+impl<K> CrashingSink<K> {
+    pub fn new(inner: K, crash: Crash) -> Self {
+        Self {
+            inner,
+            crash: Some(crash),
+            writes: 0,
+            flushes: 0,
+        }
+    }
+}
+
+fn crashed(what: &str) -> SinkError {
+    SinkError::Io(std::io::Error::other(format!("simulated crash {what}")))
+}
+
+impl<K: Sink> Sink for CrashingSink<K> {
+    async fn write(&mut self, batch: &[Event]) -> Result<WriteReport, SinkError> {
+        self.writes += 1;
+        if self.crash == Some(Crash::DuringWrite { batch: self.writes }) {
+            self.inner.write(&batch[..batch.len() / 2]).await?;
+            return Err(crashed("during write"));
+        }
+        self.inner.write(batch).await
+    }
+
+    async fn flush(&mut self) -> Result<(), SinkError> {
+        self.flushes += 1;
+        if self.crash
+            == Some(Crash::BeforeFlush {
+                batch: self.flushes,
+            })
+        {
+            return Err(crashed("before flush"));
+        }
+        self.inner.flush().await?;
+        if self.crash
+            == Some(Crash::AfterFlush {
+                batch: self.flushes,
+            })
+        {
+            return Err(crashed("after flush"));
+        }
+        Ok(())
+    }
+}
