@@ -9,6 +9,7 @@
 //! * [`state`] holds per-chat checkpoints and the `(chat_id, msg_id)` index.
 
 pub mod event;
+pub mod index;
 pub mod sink;
 pub mod source;
 pub mod state;
