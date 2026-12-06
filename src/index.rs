@@ -34,6 +34,8 @@ pub struct Counts {
     pub deletes: u64,
 }
 
+/// Cheap to clone: clones share one connection.
+#[derive(Clone)]
 pub struct Index {
     conn: libsql::Connection,
 }

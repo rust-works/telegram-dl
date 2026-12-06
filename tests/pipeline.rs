@@ -2,11 +2,9 @@
 //! No Telegram, no network: every event is synthetic.
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use telegram_dl::backoff::{FixedJitter, Retrier, RetryPolicy};
 use telegram_dl::event::Event;
 use telegram_dl::pipeline::{Pipeline, PipelineError};
 use telegram_dl::sink::{FileSink, Sink};
@@ -17,11 +15,11 @@ use telegram_dl::testing::{
 };
 use tokio::time::Instant;
 
-const CHAT: i64 = 4242;
+mod common;
 
-fn checkpoint_path(out: &Path) -> std::path::PathBuf {
-    out.join("state/checkpoint.json")
-}
+use common::{checkpoint_path, msg_ids_in, read_all, retrier};
+
+const CHAT: i64 = 4242;
 
 fn batch(ids: std::ops::RangeInclusive<i32>) -> Batch {
     let events: Vec<Event> = ids
@@ -42,51 +40,8 @@ fn batch(ids: std::ops::RangeInclusive<i32>) -> Batch {
     }
 }
 
-fn retrier() -> Retrier<FixedJitter> {
-    Retrier::with_jitter(RetryPolicy::default(), FixedJitter(0.0))
-}
-
-/// Every event in every NDJSON file under `out`, in file order.
-fn read_all(out: &Path) -> Vec<Event> {
-    let mut files: Vec<_> = glob_ndjson(&out.join("chats"));
-    files.sort();
-    files
-        .iter()
-        .flat_map(|f| {
-            fs::read_to_string(f)
-                .unwrap()
-                .lines()
-                .map(String::from)
-                .collect::<Vec<_>>()
-        })
-        .map(|line| Event::from_json_line(&line).unwrap())
-        .collect()
-}
-
-fn glob_ndjson(dir: &Path) -> Vec<std::path::PathBuf> {
-    let mut found = Vec::new();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return found;
-    };
-    for entry in entries {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            found.extend(glob_ndjson(&path));
-        } else if path.extension().is_some_and(|e| e == "ndjson") {
-            found.push(path);
-        }
-    }
-    found
-}
-
 fn msg_ids(events: &[Event]) -> BTreeSet<i32> {
-    events
-        .iter()
-        .filter_map(|e| match e {
-            Event::Message(m) => Some(m.msg_id),
-            _ => None,
-        })
-        .collect()
+    msg_ids_in(events, CHAT)
 }
 
 async fn run_once<S: Source, K: Sink>(

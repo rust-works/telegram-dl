@@ -1,5 +1,13 @@
 //! Where events come from.
 
+pub mod api;
+pub mod chat_source;
+pub mod filter;
+
+pub use api::{Dialog, LiveUpdate, TelegramApi};
+pub use chat_source::{ChatSource, Mode};
+pub use filter::ChatFilter;
+
 use crate::event::Event;
 use crate::state::ChatCheckpoint;
 

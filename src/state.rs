@@ -102,6 +102,11 @@ impl CheckpointStore {
         self.chats.get(&chat_id)
     }
 
+    /// A copy of every checkpoint, to seed a source.
+    pub fn snapshot(&self) -> BTreeMap<i64, ChatCheckpoint> {
+        self.chats.clone()
+    }
+
     pub fn chats(&self) -> impl Iterator<Item = (i64, &ChatCheckpoint)> {
         self.chats.iter().map(|(id, cp)| (*id, cp))
     }
