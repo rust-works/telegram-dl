@@ -2,18 +2,181 @@
 
 Back-fill and live-sync Telegram chats, as a **user account**, to local files.
 
-> Status: under construction. See [issue #1](https://github.com/rust-works/telegram-dl/issues/1)
-> for the design and milestones.
+It pulls a chat's complete history, then follows new messages, edits and deletes as they
+happen, and writes everything as versioned NDJSON, with attachments downloaded alongside.
+It runs locally and costs nothing.
+
+> **Status.** Everything that can be tested without a Telegram account is tested (see
+> [Testing](#testing)). The code that actually talks to Telegram (`login`, history, downloads,
+> live updates) has been compiled and unit-tested but **not yet run against a real account**.
+> Expect to find rough edges the first time you use it, and start with a single small chat.
 
 ## Read this first
 
-- **Automating a user account is a grey area under Telegram's terms of
-  service.** Telegram may rate-limit or ban accounts that behave like bots. Keep the
-  request rate low (the default is deliberately conservative) and consider using a
-  secondary account.
-- **The session file grants full access to your Telegram account.** Treat it like a
-  password. It is created with `0600` permissions; never commit it or share it.
-- Your `api_id` / `api_hash` come from <https://my.telegram.org>. Never commit them.
+- **Automating a user account is a grey area under Telegram's terms of service.** Telegram
+  may rate-limit or ban accounts that behave like bots. The defaults are deliberately gentle
+  (one history request per second). Keep them low, and consider using a secondary account.
+- **The session file grants full access to your Telegram account.** Treat it like a password.
+  It is created with `0600` permissions. Never commit it or share it. If it leaks, end it in
+  Telegram under *Settings → Devices*.
+- Your `api_id` and `api_hash` come from <https://my.telegram.org> (*API development tools*).
+  They identify your app, not your account, but keep them out of the repository anyway.
+- The archive holds your private conversations in plain text. Put it somewhere you trust.
+
+## Setup
+
+```bash
+cargo build --release
+
+# 1. Credentials: either environment variables ...
+export TELEGRAM_API_ID=123456
+export TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef
+# ... or two files, which should be readable only by you:
+mkdir -m 700 ~/.telegram
+printf '%s' 123456 > ~/.telegram/api_id
+printf '%s' 0123456789abcdef0123456789abcdef > ~/.telegram/api_hash
+chmod 600 ~/.telegram/api_id ~/.telegram/api_hash
+
+# 2. Log in once: phone number, the code Telegram sends you, and your 2FA password if set.
+telegram-dl login
+
+# 3. See your chats and their ids.
+telegram-dl chats
+```
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `login` | Interactive phone / code / 2FA login; writes the session. |
+| `chats` | Lists your dialogs with their ids. |
+| `backfill [--chat X]` | Pulls history, then stops. Resumable: kill it at any point and run it again. |
+| `run [--chat X]` | Back-fills anything missing, then follows live updates until Ctrl-C. |
+| `status` | Per-chat progress and counts, from local state only (no network). |
+
+`--chat` takes a dialog id, an `@username` or a title, and can be repeated. Channels and
+supergroups have ids like `-1001234567890`; the bare id (`1234567890`) matches too. Global
+flags: `--config`, `--out`, `-v` / `-vv` for more logging.
+
+## Configuration
+
+Optional. Copy [`telegram-dl.example.toml`](telegram-dl.example.toml) to `telegram-dl.toml`
+(git-ignored) or pass `--config`. Unknown keys are errors, so typos do not pass silently.
+It covers the output directory, which chats to include or exclude, the request rate, the
+attachment policy (all, metadata-only, a size cap, or only some types) and retry limits.
+Secrets are never read from it.
+
+## What gets written
+
+```
+<out>/
+  chats/<chat_id>/
+    events-YYYY-MM-DD.ndjson     one event per line, one file per UTC day
+    chat.json                    id, title, type, first and last seen
+  media/<chat_id>/<msg_id>-<name>
+  state/
+    checkpoint.json              per-chat progress
+    index.sqlite                 (chat_id, msg_id) lookup, used for dedupe and deletes
+```
+
+`chat_id` is Telegram's Bot API dialog id: positive for users, negative for groups, and
+`-100<id>` for channels and supergroups. A message lands in the file for its own date, an
+edit in the file for its edit date, and a delete in the file for the day it was observed.
+
+### Event schema (version 1)
+
+Every record carries `"v": 1` and a `kind`. A reader refuses any other version.
+
+```json
+{
+  "kind": "message", "v": 1,
+  "chat_id": 123, "chat_title": "Friends", "msg_id": 456,
+  "date": "2026-01-02T03:04:05Z",
+  "sender": { "id": 789, "name": "Alice", "username": "alice" },
+  "text": "hello", "entities": [{ "kind": "bold", "offset": 0, "length": 5 }],
+  "reply_to_msg_id": null, "forward_from": null,
+  "attachments": [
+    { "kind": "document", "file_name": "report.pdf", "mime": "application/pdf",
+      "size": 12345, "sha256": "…", "path": "media/123/456-report.pdf",
+      "status": "downloaded" }
+  ],
+  "observed_at": "2026-01-02T03:04:09Z",
+  "raw": null
+}
+```
+
+| `kind` | Meaning |
+|---|---|
+| `message` | A message seen for the first time (during back-fill or live). |
+| `edit` | An edit observed live. Same fields as a message, plus `edit_date`. |
+| `delete` | Messages deleted, observed live: `chat_id`, `msg_ids`, `observed_at`. |
+| `media` | Attachment state changed after the message was written (a failed download that later succeeded). |
+
+Edits and deletes are separate events; earlier records are never rewritten. `observed_at`
+is when this tool saw the event, so replays and late arrivals are distinguishable from the
+Telegram timestamp. Entity `offset` and `length` are UTF-16 code units, as Telegram reports
+them. Attachment `status` is `downloaded`, `skipped` (policy) or `failed`, with a `reason`.
+`raw` is a debug dump of the TL message and is off by default.
+
+**Delivery is at-least-once.** The dedupe key is `(chat_id, msg_id, kind, ts)`, where `ts` is
+the edit date for edits and the observation time for `media` events. The sink drops keys it
+has already stored, so a clean replay writes nothing. After a crash that lands between
+writing a batch and recording it, that batch can appear twice in a file; readers that need
+exactness should dedupe on the key. Two edits of one message within the same second share a key.
+
+## How it stays safe to kill
+
+For every batch the order is: fetch, write, **fsync**, record in the index, and only then
+save the checkpoint. Killing the process at any point therefore loses nothing: a restart
+resumes from the last saved checkpoint and the sink absorbs the replay. Checkpoints are
+saved atomically (temp file, fsync, rename). A torn last line left in an `.ndjson` file by a
+crash is cut back before appending. Attachments are written to `<name>.part`, resumed from
+the last whole chunk, size-checked, fsynced and only then renamed into place, so a half file
+never looks complete. A failed download is recorded as `failed` and retried on the next run
+without blocking the message.
+
+Back-fill walks history newest to oldest. A chat's checkpoint is the contiguous span of
+covered message ids; messages that arrived while the tool was off are caught up by walking
+down from the latest message, and that walk's own progress is checkpointed too.
+
+## Rate limits
+
+On `FLOOD_WAIT_n` the tool sleeps `n` seconds **plus** jitter, never less, then retries. A
+wait longer than a day ends the run instead of sleeping through it. Transient network errors
+back off exponentially with jitter up to a cap. A request pacer spaces history requests, and
+file chunks have their own, separate budget.
+
+## Limitations
+
+- **Edits and deletes are only recorded when seen live.** Telegram does not report
+  deletions that happened while the tool was not running, and a back-fill sees only the
+  current text of an edited message.
+- Updates that arrive during the *first* back-fill of a fresh session are not replayed as
+  edits or deletes; new messages in that window are picked up by a catch-up pass.
+- Deletes in private chats and basic groups arrive **without a chat id**. They are resolved
+  through the local index of messages this tool has stored, so a delete of a message it never
+  saw cannot be placed and is only counted.
+- A chat Telegram refuses to serve (for example a channel you were removed from) is skipped
+  with a warning and retried on the next run.
+- Secret chats are not supported (third-party MTProto clients cannot read them).
+- Service messages (joins, pins, …) are recorded with empty text; polls, contacts and
+  locations are recorded as skipped `other` attachments without their content.
+- Live updates are written one per batch, each with an fsync, which is fine for personal
+  chats and unnecessary for firehose channels.
+
+## Testing
+
+```bash
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+Live Telegram is never called in CI or by the tests. Tests use synthetic events and an
+in-memory fake of Telegram, and cover the schema, backoff and flood-wait handling,
+checkpoints, dedupe, the file sink, resumable downloads, and kill-and-resume at every batch
+and crash point (including mid-catch-up). What they cannot cover is the `grammers` layer
+itself: a short smoke test with your own account is the next step.
 
 ## Licence
 
