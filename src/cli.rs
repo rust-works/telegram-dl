@@ -174,7 +174,9 @@ async fn do_status(out: &Path) -> anyhow::Result<()> {
 
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
-    eprintln!("Stopping after the current batch... (press Ctrl-C again to quit immediately)");
+    eprintln!(
+        "Stopping... (work in progress is safe to interrupt; press Ctrl-C again to quit immediately)"
+    );
     tokio::spawn(async {
         let _ = tokio::signal::ctrl_c().await;
         std::process::exit(130);
@@ -194,6 +196,7 @@ async fn sync(config: &Config, out: PathBuf, mode: Mode, chats: Vec<String>) -> 
     let filter = ChatFilter::new(&include, &config.chats.exclude);
 
     let api = connected.api(ApiOptions {
+        filter: filter.clone(),
         out_dir: out.clone(),
         attachments: config.attachment_policy(),
         download_chunks_per_second: config.rate.download_chunks_per_second,

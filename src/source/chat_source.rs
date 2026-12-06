@@ -193,7 +193,17 @@ impl<A: TelegramApi> ChatSource<A> {
             return Ok(None);
         };
         self.pacer.wait().await;
-        let fetched = self.api.messages(chat_id, &ids).await?;
+        let fetched = match self.api.messages(chat_id, &ids).await {
+            Ok(fetched) => fetched,
+            Err(SourceError::ChatUnavailable(reason)) => {
+                // Still pending in the index, so it is tried again on a later run.
+                tracing::warn!(chat_id, %reason, "cannot retry downloads in an unavailable chat");
+                self.stats.skipped_chats += 1;
+                self.media_queue.retain(|(chat, _)| *chat != chat_id);
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
         self.media_queue.pop_front();
 
         let events: Vec<Event> = fetched

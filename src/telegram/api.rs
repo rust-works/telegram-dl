@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use grammers_client::client::UpdateStream;
-use grammers_client::media::Media;
+use grammers_client::media::{Downloadable, Media};
 use grammers_client::message::Message as TgMessage;
 use grammers_client::peer::Peer;
 use grammers_client::sender::{ConnectionParams, NoRetries, SenderPool, UpdatesConfiguration};
@@ -27,7 +27,7 @@ use super::error::classify;
 use crate::backoff::{Pacer, Retrier, RetryPolicy};
 use crate::event::{Attachment, AttachmentKind, AttachmentStatus, Message, SchemaVersion, Sender};
 use crate::media::{AttachmentPolicy, ChunkSource, Decision, MediaStore, relative_path};
-use crate::source::{Dialog, LiveUpdate, SourceError, TelegramApi};
+use crate::source::{ChatFilter, Dialog, LiveUpdate, SourceError, TelegramApi};
 
 /// Largest chunk Telegram serves; resuming is aligned to it.
 const CHUNK_SIZE: i32 = 512 * 1024;
@@ -54,6 +54,8 @@ pub struct ApiOptions {
     pub retry: RetryPolicy,
     /// Store a debug dump of the raw TL message in the `raw` field.
     pub include_raw: bool,
+    /// Live updates for chats this rejects are dropped before anything is downloaded.
+    pub filter: ChatFilter,
 }
 
 impl Default for ApiOptions {
@@ -64,6 +66,7 @@ impl Default for ApiOptions {
             download_chunks_per_second: 4.0,
             retry: RetryPolicy::default(),
             include_raw: false,
+            filter: ChatFilter::default(),
         }
     }
 }
@@ -92,6 +95,10 @@ pub async fn connect(creds: &Credentials, session_path: &Path) -> Result<Connect
     // library's own automatic sleeping is switched off.
     let params = ConnectionParams {
         retry_policy: Box::new(NoRetries),
+        // The updates receiver is not polled during a long back-fill; when the
+        // channel is full the library drops updates (and later recovers the gap).
+        // A roomier channel keeps that to a minimum.
+        updates_channel_capacity: std::num::NonZeroUsize::new(4096).expect("non-zero"),
         ..Default::default()
     };
     let SenderPool {
@@ -162,6 +169,10 @@ fn prepare_session_file(path: &Path) -> io::Result<()> {
 pub struct GrammersApi {
     client: Client,
     peers: HashMap<i64, PeerRef>,
+    /// Names from the dialog list. Live short messages (plain text in private
+    /// chats and basic groups) arrive without peer details, so titles and
+    /// sender names are looked up here.
+    names: HashMap<i64, Dialog>,
     updates_rx: Option<mpsc::Receiver<UpdatesLike>>,
     stream: Option<UpdateStream>,
     options: ApiOptions,
@@ -176,11 +187,47 @@ impl GrammersApi {
         Self {
             client,
             peers: HashMap::new(),
+            names: HashMap::new(),
             updates_rx: Some(updates),
             stream: None,
             store: MediaStore::new(options.out_dir.clone()),
             download_pacer,
             options,
+        }
+    }
+
+    /// The sender of a message that arrived without peer details. The id comes
+    /// from the message (never from the "self" placeholder, which is not a real
+    /// id); an incoming message in a private chat is from the other person.
+    fn sender_from_cache(&self, m: &TgMessage, chat_id: i64) -> Option<Sender> {
+        let id = m
+            .sender_id()
+            .and_then(|id| id.bot_api_dialog_id())
+            .or_else(|| (!m.outgoing() && chat_id > 0).then_some(chat_id))?;
+        let known = self.names.get(&id);
+        Some(Sender {
+            id,
+            name: known.and_then(|d| d.title.clone()),
+            username: known.and_then(|d| d.username.clone()),
+        })
+    }
+
+    fn wants(&self, m: &TgMessage) -> bool {
+        self.wanted(
+            m.peer_id().bot_api_dialog_id_unchecked(),
+            m.peer().and_then(title_of),
+        )
+    }
+
+    /// Whether a live update for this chat is wanted, decided before any download.
+    fn wanted(&self, chat_id: i64, title: Option<String>) -> bool {
+        match self.names.get(&chat_id) {
+            Some(dialog) => self.options.filter.allows(dialog),
+            None => self.options.filter.allows(&Dialog {
+                id: chat_id,
+                title,
+                username: None,
+            }),
         }
     }
 
@@ -195,17 +242,25 @@ impl GrammersApi {
         let chat_id = m.peer_id().bot_api_dialog_id_unchecked();
         let msg_id = m.id();
         let attachments = self.attachments(chat_id, msg_id, m.media()).await;
-        Message {
-            v: SchemaVersion,
-            chat_id,
-            chat_title: m.peer().and_then(title_of),
-            msg_id,
-            date: timestamp(m.date().as_second()),
-            sender: m.sender().map(|p| Sender {
+        let chat_title = m
+            .peer()
+            .and_then(title_of)
+            .or_else(|| self.names.get(&chat_id).and_then(|d| d.title.clone()));
+        let sender = match m.sender() {
+            Some(p) => Some(Sender {
                 id: p.id().bot_api_dialog_id_unchecked(),
                 name: title_of(p),
                 username: p.username().map(str::to_owned),
             }),
+            None => self.sender_from_cache(m, chat_id),
+        };
+        Message {
+            v: SchemaVersion,
+            chat_id,
+            chat_title,
+            msg_id,
+            date: timestamp(m.date().as_second()),
+            sender,
             text: m.text().to_string(),
             entities: entities(m.fmt_entities()),
             reply_to_msg_id: m.reply_to_message_id(),
@@ -243,7 +298,7 @@ impl GrammersApi {
             reason: None,
         };
         if !info.downloadable {
-            attachment.reason = Some("not a downloadable file".into());
+            attachment.reason = Some(info.reason.into());
             return vec![attachment];
         }
         if let Decision::Skip(reason) = self.options.attachments.decide(info.kind, info.size) {
@@ -317,10 +372,30 @@ struct Described {
     /// A size the download can be checked against.
     exact_size: Option<u64>,
     downloadable: bool,
+    /// Why it is not downloadable, when it is not.
+    reason: &'static str,
 }
+
+const EXPIRED: &str = "media is no longer available (expired or self-destructed)";
+const NOT_A_FILE: &str = "not a downloadable file";
 
 fn describe(media: &Media) -> Option<Described> {
     let document = |doc: &grammers_client::media::Document, force: Option<AttachmentKind>| {
+        // A document-less `messageMediaDocument` is expired or self-destructed
+        // media; `Document::name()` would panic on it, so it is checked first.
+        if !matches!(doc.raw.document, Some(tl::enums::Document::Document(_)))
+            || doc.to_raw_input_location().is_none()
+        {
+            return Described {
+                kind: force.unwrap_or(AttachmentKind::Document),
+                file_name: fallback_file_name(AttachmentKind::Document, None),
+                mime: None,
+                size: None,
+                exact_size: None,
+                downloadable: false,
+                reason: EXPIRED,
+            };
+        }
         let mime = doc.mime_type().map(str::to_owned);
         let attributes = match doc.raw.document.as_ref() {
             Some(tl::enums::Document::Document(d)) => d.attributes.as_slice(),
@@ -340,9 +415,19 @@ fn describe(media: &Media) -> Option<Described> {
             size,
             exact_size: size,
             downloadable: true,
+            reason: "",
         }
     };
     match media {
+        Media::Photo(photo) if photo.to_raw_input_location().is_none() => Some(Described {
+            kind: AttachmentKind::Photo,
+            file_name: fallback_file_name(AttachmentKind::Photo, Some("image/jpeg")),
+            mime: None,
+            size: None,
+            exact_size: None,
+            downloadable: false,
+            reason: EXPIRED,
+        }),
         Media::Photo(photo) => Some(Described {
             kind: AttachmentKind::Photo,
             file_name: fallback_file_name(AttachmentKind::Photo, Some("image/jpeg")),
@@ -352,6 +437,7 @@ fn describe(media: &Media) -> Option<Described> {
             // guarantee about what gets downloaded, so it is not enforced.
             exact_size: None,
             downloadable: true,
+            reason: "",
         }),
         Media::Document(doc) => Some(document(doc, None)),
         Media::Sticker(sticker) => Some(document(&sticker.document, Some(AttachmentKind::Sticker))),
@@ -364,6 +450,7 @@ fn describe(media: &Media) -> Option<Described> {
             size: None,
             exact_size: None,
             downloadable: false,
+            reason: NOT_A_FILE,
         }),
     }
 }
@@ -441,16 +528,23 @@ impl ChunkSource for GrammersChunks {
 
 impl TelegramApi for GrammersApi {
     async fn dialogs(&mut self) -> Result<Vec<Dialog>, SourceError> {
+        // Listing dialogs overwrites the saved per-channel update state with the
+        // current one. The update stream snapshots the saved state when it is
+        // created, so it must exist first or offline channel edits and deletes
+        // would never be replayed.
+        self.ensure_stream().await?;
         let mut dialogs = Vec::new();
         let mut iter = self.client.iter_dialogs();
         while let Some(dialog) = iter.next().await.map_err(|e| classify(&e))? {
             let id = dialog.peer_id().bot_api_dialog_id_unchecked();
             self.peers.insert(id, dialog.peer_ref());
-            dialogs.push(Dialog {
+            let entry = Dialog {
                 id,
                 title: title_of(dialog.peer()),
                 username: dialog.peer().username().map(str::to_owned),
-            });
+            };
+            self.names.insert(id, entry.clone());
+            dialogs.push(entry);
         }
         Ok(dialogs)
     }
@@ -494,8 +588,11 @@ impl TelegramApi for GrammersApi {
         let mut out = Vec::with_capacity(fetched.len());
         for m in fetched {
             out.push(match m {
-                Some(m) => Some(self.convert(&m).await),
-                None => None,
+                // A deleted message comes back as an empty one, not as `None`.
+                Some(m) if !matches!(m.raw, tl::enums::Message::Empty(_)) => {
+                    Some(self.convert(&m).await)
+                }
+                _ => None,
             });
         }
         Ok(out)
@@ -508,10 +605,21 @@ impl TelegramApi for GrammersApi {
             match stream.next().await.map_err(|e| classify(&e))? {
                 Update::NewMessage(m) => {
                     let m = m.into_inner();
+                    if matches!(m.raw, tl::enums::Message::Empty(_)) || !self.wants(&m) {
+                        continue;
+                    }
                     return Ok(LiveUpdate::New(self.convert(&m).await));
                 }
                 Update::MessageEdited(m) => {
                     let m = m.into_inner();
+                    // Edits without an edit date are not content edits, so they
+                    // are dropped before anything is downloaded.
+                    if matches!(m.raw, tl::enums::Message::Empty(_))
+                        || m.edit_date().is_none()
+                        || !self.wants(&m)
+                    {
+                        continue;
+                    }
                     return Ok(LiveUpdate::Edited(self.convert(&m).await));
                 }
                 Update::MessageDeleted(deleted) => {

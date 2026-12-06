@@ -221,6 +221,8 @@ pub struct FakeApi {
     /// download that succeeds on retry.
     pub refetch_overrides: BTreeMap<(i64, i32), Message>,
     pub messages_calls: usize,
+    /// Fail the nth `messages` call (1-based) once with this error.
+    pub messages_failures: BTreeMap<usize, SourceError>,
     /// How many times `commit_updates` ran.
     pub commits: usize,
     /// Updates handed out by `next_update` so far.
@@ -295,6 +297,9 @@ impl TelegramApi for FakeApi {
         ids: &[i32],
     ) -> Result<Vec<Option<Message>>, SourceError> {
         self.messages_calls += 1;
+        if let Some(err) = self.messages_failures.remove(&self.messages_calls) {
+            return Err(err);
+        }
         Ok(ids
             .iter()
             .map(|id| {

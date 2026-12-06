@@ -574,3 +574,21 @@ async fn a_live_new_message_carrying_an_edit_date_is_still_a_plain_message() {
     follow(dir.path(), api).await;
     assert_eq!(msg_ids_in(&read_all(dir.path()), CHAT), range(2));
 }
+
+#[tokio::test]
+async fn retrying_a_failed_download_in_a_chat_that_became_unreadable_does_not_abort_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    backfill(dir.path(), world_with_failed_attachment()).await;
+
+    // The chat with the failed download is no longer readable; another chat is fine.
+    let mut api = world_with_failed_attachment().with_chat(OTHER, "Fine", 3);
+    api.messages_failures
+        .insert(1, SourceError::ChatUnavailable("CHANNEL_PRIVATE".into()));
+    let (summary, source) = backfill(dir.path(), api).await;
+
+    assert_eq!(summary.written, 3, "the other chat is still archived");
+    assert_eq!(source.stats().skipped_chats, 1);
+    // It stays pending, to be tried again if access returns.
+    let sink = FileSink::open(dir.path()).await.unwrap();
+    assert_eq!(sink.index().pending_media().await.unwrap(), vec![(CHAT, 2)]);
+}
