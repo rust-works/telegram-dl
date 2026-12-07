@@ -50,6 +50,7 @@ telegram-dl chats
 |---|---|
 | `login` | Interactive phone / code / 2FA login; writes the session. |
 | `chats` | Lists your dialogs with their ids. |
+| `select` | Terminal UI to tick the chats to back-fill; see below. |
 | `backfill [--chat X]` | Pulls history, then stops. Resumable: kill it at any point and run it again. |
 | `run [--chat X]` | Back-fills anything missing, then follows live updates until Ctrl-C. |
 | `status` | Per-chat progress and counts, from local state only (no network). |
@@ -57,6 +58,32 @@ telegram-dl chats
 `--chat` takes a dialog id, an `@username` or a title, and can be repeated. Channels and
 supergroups have ids like `-1001234567890`; the bare id (`1234567890`) matches too. Global
 flags: `--config`, `--out`, `-v` / `-vv` for more logging.
+
+### Choosing chats
+
+```bash
+telegram-dl select     # tick chats, press Enter
+telegram-dl backfill   # downloads the ticked chats
+```
+
+| Key | Action |
+|---|---|
+| `↑` `↓` (or `k` `j`), `PgUp` `PgDn`, `Home` `End` | Move |
+| `Space` | Tick or untick |
+| `a` | Tick all chats shown, or untick them |
+| `/` | Search by title, username or id; `Enter` keeps the results, `Esc` clears them |
+| `Enter` | Save and exit |
+| `q` or `Esc` | Quit without saving (press twice if you changed something) |
+
+The ticked chats are saved by id as `chats.include` in `~/.telegram-dl/settings.json`; other
+settings are kept. `backfill` and `run` both use it, and `--chat` overrides it for one run.
+
+- Chats you join later are not included until you tick them.
+- Unticking a chat stops future downloads. What is already archived stays.
+- To go back to every chat, delete `chats.include` from the settings file. `select` will not
+  save an empty list, because that means every chat.
+- Chats in `chats.exclude` show as `[-]` and cannot be ticked.
+- A `chats.include` in `telegram-dl.toml` overrides the saved selection; `select` warns you.
 
 ## Configuration
 
@@ -219,7 +246,7 @@ the first things to check when you try it:
   had not been processed yet. Fixing it means tracking the update position per update
   instead of using the library's `sync_update_state`.
 - **`backfill` moves Telegram's saved per-channel update position forward** (listing dialogs
-  does this inside the library). Offline edits and deletes in channels and supergroups are
+  does this inside the library, so `chats` and `select` do it too). Offline edits and deletes in channels and supergroups are
   only captured by `run` sessions that were already following. Prefer `run` for chats where
   edits and deletes matter.
 - **First `run` replays everything since login.** The login stores an update position, so

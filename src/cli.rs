@@ -3,22 +3,25 @@
 //! ```text
 //! telegram-dl login                 interactive phone / code / 2FA, writes the session
 //! telegram-dl chats                 list dialogs with ids
+//! telegram-dl select                choose in a terminal UI what to back-fill
 //! telegram-dl backfill [--chat X]   pull history, resumable
 //! telegram-dl run [--chat X]        back-fill anything missing, then follow live updates
 //! telegram-dl status                per-chat checkpoint and counts
 //! ```
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 
 use crate::backoff::{Pacer, Retrier};
-use crate::config::{Config, user_settings_path};
+use crate::config::{Config, save_include, user_settings_path};
+use crate::picker::{self, Action, Picker};
 use crate::pipeline::Pipeline;
 use crate::sink::FileSink;
 use crate::sink::file::chat_kind;
-use crate::source::{ChatFilter, ChatSource, Mode, TelegramApi};
+use crate::source::{ChatFilter, ChatSource, Dialog, Mode, TelegramApi};
 use crate::state::CheckpointStore;
 use crate::telegram::api::{ApiOptions, connect};
 use crate::telegram::creds;
@@ -60,6 +63,8 @@ pub enum Command {
     Login,
     /// List your chats with their ids.
     Chats,
+    /// Tick the chats to back-fill, saved to ~/.telegram-dl/settings.json.
+    Select,
     /// Pull history for every chat (or the chosen ones), then stop. Resumable.
     Backfill {
         /// A chat id, @username or title. Repeat to choose several.
@@ -106,6 +111,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Login => do_login(&config).await,
         Command::Chats => do_chats(&config).await,
+        Command::Select => do_select(&config, settings, config_path).await,
         Command::Backfill { chat } => sync(&config, out, Mode::Backfill, chat).await,
         Command::Run { chat } => sync(&config, out, Mode::Follow, chat).await,
         Command::Status => do_status(&out).await,
@@ -145,7 +151,7 @@ async fn do_login(config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn do_chats(config: &Config) -> anyhow::Result<()> {
+async fn list_dialogs(config: &Config) -> anyhow::Result<Vec<Dialog>> {
     let creds = credentials(config)?;
     let mut connected = connect(&creds, &session_path(config)?).await?;
     let outcome = async {
@@ -155,8 +161,11 @@ async fn do_chats(config: &Config) -> anyhow::Result<()> {
     }
     .await;
     connected.shutdown().await;
+    outcome
+}
 
-    for dialog in outcome? {
+async fn do_chats(config: &Config) -> anyhow::Result<()> {
+    for dialog in list_dialogs(config).await? {
         println!(
             "{:>16}  {:<7} {:<24} {}",
             dialog.id,
@@ -164,6 +173,56 @@ async fn do_chats(config: &Config) -> anyhow::Result<()> {
             dialog.username.map(|u| format!("@{u}")).unwrap_or_default(),
             dialog.title.unwrap_or_default(),
         );
+    }
+    Ok(())
+}
+
+async fn do_select(
+    config: &Config,
+    settings: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        anyhow::bail!("select needs an interactive terminal");
+    }
+    let settings = settings.context("cannot find the settings file; set HOME")?;
+    // The selection being edited is the one in the settings file itself.
+    let current = Config::load(Some(&settings), None)?.chats.include;
+
+    eprintln!("Fetching your chats...");
+    let dialogs = list_dialogs(config).await?;
+    if dialogs.is_empty() {
+        anyhow::bail!("Telegram listed no chats");
+    }
+    let mut picker = Picker::new(dialogs, &current, &config.chats.exclude);
+    if picker::run(&mut picker).context("the terminal UI failed")? != Action::Save {
+        println!("Nothing saved.");
+        return Ok(());
+    }
+
+    let selection = picker.selection();
+    save_include(&settings, &selection)?;
+    println!("Saved {} chats to {}.", picker.chosen(), settings.display());
+    if !picker.unmatched().is_empty() {
+        println!(
+            "Kept entries that match none of your chats: {}",
+            picker.unmatched().join(", ")
+        );
+    }
+    for dialog in picker.also_matched() {
+        println!(
+            "warning: chat {} is also included, because its id shares digits with a ticked one",
+            dialog.id
+        );
+    }
+    let effective = Config::load(Some(&settings), config_path.as_deref())?;
+    match config_path {
+        Some(path) if effective.chats.include != selection => println!(
+            "warning: {} sets chats.include, which overrides this selection. \
+             Remove that line to use it.",
+            path.display()
+        ),
+        _ => println!("Run `telegram-dl backfill` to download them."),
     }
     Ok(())
 }
@@ -267,6 +326,7 @@ mod tests {
     fn every_command_parses() {
         assert!(matches!(parse(&["login"]).command, Command::Login));
         assert!(matches!(parse(&["chats"]).command, Command::Chats));
+        assert!(matches!(parse(&["select"]).command, Command::Select));
         assert!(matches!(parse(&["status"]).command, Command::Status));
         assert!(matches!(parse(&["run"]).command, Command::Run { chat } if chat.is_empty()));
     }

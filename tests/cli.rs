@@ -32,7 +32,7 @@ fn help_lists_every_command_and_the_terms_of_service_warning() {
     let out = run(bin(home.path()).arg("--help"));
     assert!(out.status.success());
     let help = text(&out.stdout);
-    for command in ["login", "chats", "backfill", "run", "status"] {
+    for command in ["login", "chats", "select", "backfill", "run", "status"] {
         assert!(help.contains(command), "missing {command}:\n{help}");
     }
     assert!(help.contains("terms of service"));
@@ -162,6 +162,20 @@ fn a_bad_settings_file_stops_the_command_and_is_named() {
         err.contains("settings.json") && err.contains("dirr"),
         "{err}"
     );
+}
+
+#[test]
+fn select_without_a_terminal_says_so_and_changes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let json = r#"{"chats": {"include": ["7"]}}"#;
+    write_settings(home.path(), json);
+    // The test harness gives the child pipes, not a terminal.
+    let out = run(bin(home.path()).arg("select"));
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    assert!(err.contains("interactive terminal"), "{err}");
+    let saved = std::fs::read_to_string(home.path().join(".telegram-dl/settings.json")).unwrap();
+    assert_eq!(saved, json);
 }
 
 #[test]

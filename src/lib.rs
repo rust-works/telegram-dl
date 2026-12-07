@@ -14,6 +14,7 @@ pub mod config;
 pub mod event;
 pub mod index;
 pub mod media;
+pub mod picker;
 pub mod pipeline;
 pub mod sink;
 pub mod source;
