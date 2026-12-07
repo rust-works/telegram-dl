@@ -14,7 +14,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 
 use crate::backoff::{Pacer, Retrier};
-use crate::config::Config;
+use crate::config::{Config, user_settings_path};
 use crate::pipeline::Pipeline;
 use crate::sink::FileSink;
 use crate::sink::file::chat_kind;
@@ -34,14 +34,15 @@ pub const DEFAULT_CONFIG: &str = "telegram-dl.toml";
     about = "Back-fill and live-sync Telegram chats, as a user account, to local files",
     long_about = "Back-fill and live-sync Telegram chats, as a user account, to local files.\n\n\
         Automating a user account is a grey area under Telegram's terms of service. Keep the \
-        request rate low. The session file grants full access to your account; protect it."
+        request rate low. The session file grants full access to your account; protect it.",
+    after_help = "Defaults, such as where back-fills go, are read from ~/.telegram-dl/settings.json."
 )]
 pub struct Cli {
-    /// Configuration file (default: ./telegram-dl.toml if it exists).
+    /// Configuration file (default: ./telegram-dl.toml if it exists). Overrides settings.json.
     #[arg(long, short, global = true, env = "TELEGRAM_DL_CONFIG")]
     pub config: Option<PathBuf>,
 
-    /// Output directory (overrides the config file).
+    /// Output directory (overrides the settings and config files).
     #[arg(long, short, global = true)]
     pub out: Option<PathBuf>,
 
@@ -98,7 +99,8 @@ pub fn log_directive(verbose: u8) -> &'static str {
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
     let cwd = std::env::current_dir().context("cannot determine the current directory")?;
     let config_path = find_config(cli.config.as_deref(), &cwd);
-    let config = Config::load(config_path.as_deref())?;
+    let settings = user_settings_path(std::env::var_os("HOME").map(PathBuf::from));
+    let config = Config::load(settings.as_deref(), config_path.as_deref())?;
     let out = cli.out.clone().unwrap_or_else(|| config.output_dir());
 
     match cli.command {

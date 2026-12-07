@@ -1,8 +1,10 @@
-//! The TOML configuration file.
+//! Configuration: the user's settings file and the TOML configuration file.
 //!
-//! Every key is optional. Unknown keys are an error, so a typo such as
+//! Both have the same keys. `~/.telegram-dl/settings.json` holds a user's
+//! defaults; a TOML file (`./telegram-dl.toml` or `--config`) overrides it key
+//! by key. Every key is optional. Unknown keys are an error, so a typo such as
 //! `max_sise` is reported instead of silently ignored. Secrets are never read
-//! from here: the `api_id` and `api_hash` come from the environment or the
+//! from either: the `api_id` and `api_hash` come from the environment or the
 //! credentials directory (see [`crate::telegram::creds`]).
 
 use std::fmt;
@@ -11,10 +13,21 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde::de::{self, Deserializer, Visitor};
+use serde_json::Value;
 
 use crate::backoff::RetryPolicy;
 use crate::event::AttachmentKind;
 use crate::media::{AttachmentPolicy, DownloadMode};
+
+/// The user's settings file, relative to the home directory.
+pub const USER_SETTINGS: &str = ".telegram-dl/settings.json";
+
+/// Paths that must not depend on where the command is run from, as JSON pointers.
+const SETTINGS_PATHS: [&str; 3] = [
+    "/output/dir",
+    "/telegram/credentials_dir",
+    "/telegram/session",
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -27,6 +40,11 @@ pub enum ConfigError {
     Parse {
         path: PathBuf,
         source: toml::de::Error,
+    },
+    #[error("invalid settings in {path}: {source}")]
+    ParseSettings {
+        path: PathBuf,
+        source: serde_json::Error,
     },
     #[error("invalid configuration: {0}")]
     Invalid(String),
@@ -186,22 +204,22 @@ impl<'de> Deserialize<'de> for Size {
 }
 
 impl Config {
-    /// Load a config file, or the defaults when `path` is `None`.
-    pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
-        let Some(path) = path else {
-            return Ok(Self::default());
-        };
-        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let config = Self::from_toml(&text).map_err(|e| match e {
-            ConfigError::Parse { source, .. } => ConfigError::Parse {
-                path: path.to_path_buf(),
-                source,
-            },
-            other => other,
-        })?;
+    /// The defaults, overridden by the user's settings file if it exists, then
+    /// by the TOML file if one is given. Each file is checked on its own, so an
+    /// error names the file at fault.
+    pub fn load(settings: Option<&Path>, toml_file: Option<&Path>) -> Result<Self, ConfigError> {
+        let mut merged = Value::Object(Default::default());
+        if let Some(path) = settings
+            && let Some(layer) = settings_layer(path)?
+        {
+            overlay(&mut merged, layer);
+        }
+        if let Some(path) = toml_file {
+            overlay(&mut merged, toml_layer(path)?);
+        }
+        let config: Config =
+            serde_json::from_value(merged).map_err(|e| ConfigError::Invalid(e.to_string()))?;
+        config.validate()?;
         Ok(config)
     }
 
@@ -285,6 +303,93 @@ impl Config {
             Some(path) => Some(expand_home(path)),
             None => self.credentials_dir().map(|d| d.join("session.sqlite")),
         }
+    }
+}
+
+/// The settings file for a home directory, if there is a home directory.
+pub fn user_settings_path(home: Option<PathBuf>) -> Option<PathBuf> {
+    home.filter(|h| !h.as_os_str().is_empty())
+        .map(|h| h.join(USER_SETTINGS))
+}
+
+fn read(path: &Path) -> Result<String, ConfigError> {
+    std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn name_file(error: ConfigError, path: &Path) -> ConfigError {
+    match error {
+        ConfigError::Parse { source, .. } => ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        },
+        ConfigError::Invalid(why) => ConfigError::Invalid(format!("{why} (in {})", path.display())),
+        other => other,
+    }
+}
+
+/// The keys a settings file sets, or `None` if there is no such file.
+fn settings_layer(path: &Path) -> Result<Option<Value>, ConfigError> {
+    let text = match read(path) {
+        Ok(text) => text,
+        // A dangling symlink is a mistake to report, not an absent file.
+        Err(ConfigError::Read { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound
+                && path.symlink_metadata().is_err() =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let parse = |source| ConfigError::ParseSettings {
+        path: path.to_path_buf(),
+        source,
+    };
+    let value: Value = serde_json::from_str(&text).map_err(parse)?;
+    let invalid = |why: String| name_file(ConfigError::Invalid(why), path);
+    // serde would also accept an array here and quietly ignore its meaning.
+    if !value.is_object() {
+        return Err(invalid("the top level must be a JSON object".to_string()));
+    }
+    // From the text rather than `value`, so errors carry a line and column.
+    let config: Config = serde_json::from_str(&text).map_err(parse)?;
+    config.validate().map_err(|e| name_file(e, path))?;
+    for pointer in SETTINGS_PATHS {
+        if let Some(Value::String(dir)) = value.pointer(pointer) {
+            let dir = Path::new(dir);
+            if !(dir.is_absolute() || dir.starts_with("~")) {
+                let key = pointer[1..].replace('/', ".");
+                return Err(invalid(format!(
+                    "{key} must be an absolute path or start with ~/"
+                )));
+            }
+        }
+    }
+    Ok(Some(value))
+}
+
+/// The keys a TOML file sets.
+fn toml_layer(path: &Path) -> Result<Value, ConfigError> {
+    let text = read(path)?;
+    Config::from_toml(&text).map_err(|e| name_file(e, path))?;
+    let table: toml::Table = toml::from_str(&text).map_err(|source| ConfigError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    serde_json::to_value(table).map_err(|e| name_file(ConfigError::Invalid(e.to_string()), path))
+}
+
+/// Merge `over` into `base`: tables merge key by key, anything else replaces.
+fn overlay(base: &mut Value, over: Value) {
+    match (base, over) {
+        (Value::Object(base), Value::Object(over)) => {
+            for (key, value) in over {
+                overlay(base.entry(key).or_insert(Value::Null), value);
+            }
+        }
+        (base, over) => *base = over,
     }
 }
 
@@ -438,9 +543,9 @@ mod tests {
     #[test]
     fn a_missing_file_is_a_clear_error_and_no_path_means_defaults() {
         let dir = tempfile::tempdir().unwrap();
-        let err = Config::load(Some(&dir.path().join("nope.toml"))).unwrap_err();
+        let err = Config::load(None, Some(&dir.path().join("nope.toml"))).unwrap_err();
         assert!(matches!(err, ConfigError::Read { .. }));
-        assert_eq!(Config::load(None).unwrap(), Config::default());
+        assert_eq!(Config::load(None, None).unwrap(), Config::default());
     }
 
     #[test]
@@ -448,8 +553,128 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.toml");
         std::fs::write(&path, "[rate\n").unwrap();
-        let err = Config::load(Some(&path)).unwrap_err();
+        let err = Config::load(None, Some(&path)).unwrap_err();
         assert!(err.to_string().contains("t.toml"), "{err}");
+    }
+
+    /// Write the two files and load them. `None` means the file is absent.
+    fn layered(settings: Option<&str>, toml_text: Option<&str>) -> Result<Config, ConfigError> {
+        let dir = tempfile::tempdir().unwrap();
+        let json = dir.path().join("settings.json");
+        let file = dir.path().join("t.toml");
+        if let Some(text) = settings {
+            std::fs::write(&json, text).unwrap();
+        }
+        if let Some(text) = toml_text {
+            std::fs::write(&file, text).unwrap();
+        }
+        Config::load(Some(&json), toml_text.map(|_| file.as_path()))
+    }
+
+    #[test]
+    fn the_settings_file_is_optional() {
+        assert_eq!(layered(None, None).unwrap(), Config::default());
+        assert_eq!(layered(Some("{}"), None).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn the_settings_file_sets_the_default_output_directory() {
+        let config = layered(Some(r#"{"output": {"dir": "/data/tg"}}"#), None).unwrap();
+        assert_eq!(config.output_dir(), PathBuf::from("/data/tg"));
+        assert_eq!(config.rate, Rate::default());
+    }
+
+    #[test]
+    fn the_settings_file_takes_every_key_the_toml_file_does() {
+        let config = layered(
+            Some(
+                r#"{
+                    "output": {"dir": "~/tg"},
+                    "telegram": {"credentials_dir": "~/secrets", "session": "/s/me.sqlite"},
+                    "chats": {"include": ["@a"], "exclude": ["b"]},
+                    "rate": {"requests_per_second": 0.5, "download_chunks_per_second": 2, "batch_size": 10},
+                    "attachments": {"mode": "metadata_only", "max_size": "2KiB", "kinds": ["photo"]},
+                    "retry": {"max_attempts": 3, "base_seconds": 2, "cap_seconds": 9, "max_flood_wait_seconds": 60},
+                    "debug": {"include_raw": true}
+                }"#,
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(config.output.dir, PathBuf::from("~/tg"));
+        assert_eq!(config.chats.include, ["@a"]);
+        assert_eq!(config.rate.batch_size, 10);
+        assert_eq!(config.attachments.max_size, Some(Size(2048)));
+        assert_eq!(config.retry.max_flood_wait_seconds, Some(60));
+        assert!(config.debug.include_raw);
+    }
+
+    #[test]
+    fn a_toml_file_overrides_the_settings_key_by_key() {
+        let config = layered(
+            Some(
+                r#"{
+                    "output": {"dir": "/data/tg"},
+                    "chats": {"include": ["@a", "@b"]},
+                    "rate": {"requests_per_second": 0.5, "batch_size": 10}
+                }"#,
+            ),
+            Some("[chats]\ninclude = [\"@c\"]\n[rate]\nbatch_size = 20\n"),
+        )
+        .unwrap();
+        // Not mentioned in the TOML file: kept from the settings.
+        assert_eq!(config.output.dir, PathBuf::from("/data/tg"));
+        assert_eq!(config.rate.requests_per_second, 0.5);
+        // Mentioned: replaced, lists included.
+        assert_eq!(config.rate.batch_size, 20);
+        assert_eq!(config.chats.include, ["@c"]);
+    }
+
+    #[test]
+    fn mistakes_in_the_settings_file_are_reported_with_its_name() {
+        for (text, expected) in [
+            ("{", "line 1"),
+            ("[]", "JSON object"),
+            (r#"{"output": {"directory": "/x"}}"#, "directory"),
+            (r#"{"telegram": {"api_hash": "x"}}"#, "api_hash"),
+            (r#"{"rate": {"batch_size": 0}}"#, "batch_size"),
+            (r#"{"output": {"dir": "out"}}"#, "output.dir must be"),
+            (r#"{"output": {"dir": ""}}"#, "output.dir must be"),
+            (
+                r#"{"telegram": {"session": "me.sqlite"}}"#,
+                "telegram.session",
+            ),
+        ] {
+            let err = layered(Some(text), None).unwrap_err().to_string();
+            assert!(err.contains("settings.json"), "{text}: {err}");
+            assert!(err.contains(expected), "{text}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_toml_file_may_still_use_relative_paths() {
+        let config = layered(None, Some("[output]\ndir = \"here\"")).unwrap();
+        assert_eq!(config.output_dir(), PathBuf::from("here"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_settings_link_that_points_nowhere_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("settings.json");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &link).unwrap();
+        let err = Config::load(Some(&link), None).unwrap_err();
+        assert!(matches!(err, ConfigError::Read { .. }), "{err}");
+    }
+
+    #[test]
+    fn the_settings_file_lives_under_home() {
+        assert_eq!(
+            user_settings_path(Some("/home/me".into())),
+            Some(PathBuf::from("/home/me/.telegram-dl/settings.json"))
+        );
+        assert_eq!(user_settings_path(Some(PathBuf::new())), None);
+        assert_eq!(user_settings_path(None), None);
     }
 
     #[test]

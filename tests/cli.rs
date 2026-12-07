@@ -107,6 +107,63 @@ fn a_tilde_in_the_output_directory_means_home() {
     assert!(err.contains(&expected.display().to_string()), "{err}");
 }
 
+fn write_settings(home: &Path, json: &str) {
+    let dir = home.join(".telegram-dl");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("settings.json"), json).unwrap();
+}
+
+/// The directory `status` looked in, read from its "no archive" error.
+fn assert_looked_in(cmd: &mut Command, expected: &Path) {
+    let err = text(&run(cmd.arg("status")).stderr);
+    let message = format!("no archive found at {}", expected.display());
+    assert!(err.contains(&message), "wanted `{message}`, got: {err}");
+}
+
+#[test]
+fn settings_in_home_choose_the_output_directory_unless_overridden() {
+    let home = tempfile::tempdir().unwrap();
+    let work = home.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    write_settings(home.path(), r#"{"output": {"dir": "~/from-settings"}}"#);
+    let at_work = || {
+        let mut cmd = bin(home.path());
+        cmd.current_dir(&work);
+        cmd
+    };
+
+    assert_looked_in(&mut at_work(), &home.path().join("from-settings"));
+
+    // A config file that says nothing about the output leaves the setting alone.
+    std::fs::write(work.join("telegram-dl.toml"), "[rate]\nbatch_size = 5\n").unwrap();
+    assert_looked_in(&mut at_work(), &home.path().join("from-settings"));
+
+    std::fs::write(
+        work.join("telegram-dl.toml"),
+        "[output]\ndir = \"from-toml\"\n",
+    )
+    .unwrap();
+    assert_looked_in(&mut at_work(), Path::new("from-toml"));
+
+    assert_looked_in(
+        at_work().args(["--out", "from-flag"]),
+        Path::new("from-flag"),
+    );
+}
+
+#[test]
+fn a_bad_settings_file_stops_the_command_and_is_named() {
+    let home = tempfile::tempdir().unwrap();
+    write_settings(home.path(), r#"{"output": {"dirr": "/x"}}"#);
+    let out = run(bin(home.path()).arg("backfill"));
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("settings.json") && err.contains("dirr"),
+        "{err}"
+    );
+}
+
 #[test]
 fn commands_that_need_telegram_explain_missing_credentials() {
     let home = tempfile::tempdir().unwrap();
