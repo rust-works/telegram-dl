@@ -407,10 +407,41 @@ pub fn expand_home(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    const EXAMPLE: &str = include_str!("../telegram-dl.example.toml");
+
     #[test]
-    fn the_example_config_in_the_repository_is_valid_and_matches_the_defaults() {
-        let example = Config::from_toml(include_str!("../telegram-dl.example.toml")).unwrap();
-        assert_eq!(example, Config::default());
+    fn a_copy_of_the_example_config_overrides_nothing() {
+        let table: toml::Table = toml::from_str(EXAMPLE).unwrap();
+        for (section, keys) in &table {
+            assert!(
+                keys.as_table().is_some_and(|t| t.is_empty()),
+                "[{section}] sets a key, which would override the user's settings"
+            );
+        }
+        assert_eq!(Config::from_toml(EXAMPLE).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn every_commented_key_in_the_example_config_is_valid() {
+        let uncommented: String = EXAMPLE
+            .lines()
+            .map(|line| match line.strip_prefix("# ") {
+                Some(rest)
+                    if rest.split_once(" = ").is_some_and(|(key, _)| {
+                        key.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                    }) =>
+                {
+                    rest
+                }
+                _ => line,
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let config = Config::from_toml(&uncommented).unwrap();
+        assert_eq!(config.output, Output::default());
+        assert_eq!(config.rate, Rate::default());
+        assert!(config.attachments.max_size.is_some());
+        assert!(config.retry.max_attempts.is_some());
     }
 
     #[test]

@@ -1,10 +1,12 @@
-# Copy to telegram-dl.toml (which is git-ignored) and adjust. Every key is optional.
+# Copy to telegram-dl.toml (which is git-ignored) and adjust. Every key is optional,
+# and the values shown are the defaults unless noted. A key you uncomment here
+# overrides the same key in ~/.telegram-dl/settings.json.
 # Secrets do not belong here: the api_id and api_hash come from the environment
 # (TELEGRAM_API_ID / TELEGRAM_API_HASH) or from files in the credentials directory.
 
 [output]
 # Events, media and state are written under this directory.
-dir = "out"
+# dir = "out"
 
 [telegram]
 # Holds the `api_id` and `api_hash` files and, by default, the session file.
@@ -14,17 +16,17 @@ dir = "out"
 [chats]
 # Dialog ids, @usernames or titles. An empty include list means every chat.
 # Channels may be given as -100<id> or with the bare id.
-include = []
-exclude = []
+# include = []
+# exclude = []
 
 [rate]
 # Keep these low: automating a user account is a grey area under Telegram's terms.
-requests_per_second = 1.0
-download_chunks_per_second = 4.0
-batch_size = 100  # messages per history request, at most 100
+# requests_per_second = 1.0
+# download_chunks_per_second = 4.0
+# batch_size = 100  # messages per history request, at most 100
 
 [attachments]
-mode = "all"          # or "metadata_only"
+# mode = "all"          # or "metadata_only"
 # max_size = "50MB"   # skip larger files; bytes or a string with a unit
 # kinds = ["photo", "document", "video", "audio", "voice", "sticker"]  # empty = all
 
@@ -36,4 +38,4 @@ mode = "all"          # or "metadata_only"
 
 [debug]
 # Store a debug dump of each raw TL message in the `raw` field. Large; off by default.
-include_raw = false
+# include_raw = false

@@ -60,11 +60,46 @@ flags: `--config`, `--out`, `-v` / `-vv` for more logging.
 
 ## Configuration
 
-Optional. Copy [`telegram-dl.example.toml`](telegram-dl.example.toml) to `telegram-dl.toml`
-(git-ignored) or pass `--config`. Unknown keys are errors, so typos do not pass silently.
-It covers the output directory, which chats to include or exclude, the request rate, the
-attachment policy (all, metadata-only, a size cap, or only some types) and retry limits.
-Secrets are never read from it.
+Everything is optional. Settings come from these, each overriding the one before:
+
+1. `~/.telegram-dl/settings.json`: your defaults, used from any directory.
+2. `./telegram-dl.toml`, or the file given by `--config` (or `TELEGRAM_DL_CONFIG`).
+3. `--out`, for the output directory.
+
+### Where back-fills go
+
+By default, events, media and state are written to `out/` under the current directory. To
+use one place from anywhere, create `~/.telegram-dl/settings.json`:
+
+```json
+{
+  "output": { "dir": "~/telegram-archive" }
+}
+```
+
+`backfill`, `run` and `status` all use it. Changing it does not move an existing archive.
+To keep one, stop `telegram-dl`, then move the whole directory, including `state/`, to the
+new place.
+
+### Other settings
+
+The settings file and the TOML file take the same keys:
+[`telegram-dl.example.toml`](telegram-dl.example.toml) lists them all. They cover the output
+directory, which chats to include or exclude, the request rate, the attachment policy (all,
+metadata-only, a size cap, or only some types) and retry limits. In JSON, a TOML section such
+as `[rate]` is an object:
+
+```json
+{
+  "output": { "dir": "~/telegram-archive" },
+  "rate": { "requests_per_second": 0.5 },
+  "attachments": { "max_size": "50MB" }
+}
+```
+
+A TOML file overrides the settings file key by key; a list replaces the whole list. Paths in
+`settings.json` must be absolute or start with `~/`. Unknown keys are errors, so typos do not
+pass silently. Secrets are never read from either file.
 
 ## What gets written
 
