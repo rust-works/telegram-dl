@@ -8,6 +8,7 @@
 //! credentials directory (see [`crate::telegram::creds`]).
 
 use std::fmt;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -45,6 +46,11 @@ pub enum ConfigError {
     ParseSettings {
         path: PathBuf,
         source: serde_json::Error,
+    },
+    #[error("cannot write {path}: {source}")]
+    Write {
+        path: PathBuf,
+        source: std::io::Error,
     },
     #[error("invalid configuration: {0}")]
     Invalid(String),
@@ -381,6 +387,44 @@ fn toml_layer(path: &Path) -> Result<Value, ConfigError> {
     serde_json::to_value(table).map_err(|e| name_file(ConfigError::Invalid(e.to_string()), path))
 }
 
+/// Set `chats.include` in a settings file, creating the file if needed and
+/// keeping every other key. The file is replaced atomically.
+pub fn save_include(path: &Path, include: &[String]) -> Result<(), ConfigError> {
+    let invalid = |why: &str| name_file(ConfigError::Invalid(why.to_string()), path);
+    // Read now rather than trusting an earlier copy, so later edits survive.
+    let mut value = settings_layer(path)?.unwrap_or_else(|| Value::Object(Default::default()));
+    value
+        .as_object_mut()
+        .ok_or_else(|| invalid("the top level must be a JSON object"))?
+        .entry("chats")
+        .or_insert_with(|| Value::Object(Default::default()))
+        .as_object_mut()
+        .ok_or_else(|| invalid("chats must be a JSON object"))?
+        .insert("include".to_string(), include.into());
+    let mut text = serde_json::to_string_pretty(&value).map_err(|e| invalid(&e.to_string()))?;
+    text.push('\n');
+    replace(path, &text).map_err(|source| ConfigError::Write {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn replace(path: &Path, text: &str) -> std::io::Result<()> {
+    // Write through a symlink, such as one into a dotfiles repository.
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = target.with_extension("json.tmp");
+    let mut file = std::fs::File::create(&tmp)?;
+    if let Ok(old) = std::fs::metadata(&target) {
+        file.set_permissions(old.permissions())?;
+    }
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, &target)
+}
+
 /// Merge `over` into `base`: tables merge key by key, anything else replaces.
 fn overlay(base: &mut Value, over: Value) {
     match (base, over) {
@@ -696,6 +740,69 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("gone"), &link).unwrap();
         let err = Config::load(Some(&link), None).unwrap_err();
         assert!(matches!(err, ConfigError::Read { .. }), "{err}");
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn saving_a_selection_creates_the_file_and_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(USER_SETTINGS);
+        save_include(&path, &ids(&["-5", "7"])).unwrap();
+        let config = Config::load(Some(&path), None).unwrap();
+        assert_eq!(config.chats.include, ["-5", "7"]);
+    }
+
+    #[test]
+    fn saving_a_selection_keeps_every_other_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"output": {"dir": "~/tg"}, "chats": {"include": ["1"], "exclude": ["Spam"]},
+                "rate": {"batch_size": 10}}"#,
+        )
+        .unwrap();
+        save_include(&path, &ids(&["2"])).unwrap();
+        let config = Config::load(Some(&path), None).unwrap();
+        assert_eq!(config.chats.include, ["2"]);
+        assert_eq!(config.chats.exclude, ["Spam"]);
+        assert_eq!(config.output.dir, PathBuf::from("~/tg"));
+        assert_eq!(config.rate.batch_size, 10);
+        // Defaults are not written out: only what the user or this save set.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("requests_per_second"), "{text}");
+    }
+
+    #[test]
+    fn a_file_with_mistakes_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for text in ["{ not json", r#"{"outpt": {}}"#, r#"{"chats": []}"#] {
+            std::fs::write(&path, text).unwrap();
+            assert!(save_include(&path, &ids(&["2"])).is_err(), "{text}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_a_symlink_and_the_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.json");
+        let link = dir.path().join("settings.json");
+        std::fs::write(&real, "{}").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        save_include(&link, &ids(&["2"])).unwrap();
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(std::fs::read_to_string(&real).unwrap().contains("\"2\""));
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]
