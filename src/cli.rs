@@ -4,7 +4,7 @@
 //! telegram-dl login                 interactive phone / code / 2FA, writes the session
 //! telegram-dl chats                 list dialogs with ids
 //! telegram-dl select                choose in a terminal UI what to back-fill
-//! telegram-dl backfill [--chat X]   pull history, resumable
+//! telegram-dl backfill [--chat X]   pull history, resumable; --progress for bars
 //! telegram-dl run [--chat X]        back-fill anything missing, then follow live updates
 //! telegram-dl status                per-chat checkpoint and counts
 //! ```
@@ -19,6 +19,8 @@ use crate::backoff::{Pacer, Retrier};
 use crate::config::{Config, save_include, user_settings_path};
 use crate::picker::{self, Action, Picker};
 use crate::pipeline::Pipeline;
+use crate::progress::display::{Display, above_bars};
+use crate::progress::{ProgressSink, Tracker};
 use crate::sink::FileSink;
 use crate::sink::file::chat_kind;
 use crate::source::{ChatFilter, ChatSource, Dialog, Mode, TelegramApi};
@@ -70,6 +72,10 @@ pub enum Command {
         /// A chat id, @username or title. Repeat to choose several.
         #[arg(long, allow_hyphen_values = true)]
         chat: Vec<String>,
+        /// Show a progress bar for each chat instead of logging each batch.
+        /// Asks Telegram for each chat's size, one extra request per chat.
+        #[arg(long)]
+        progress: bool,
     },
     /// Back-fill anything missing, then follow live updates until Ctrl-C.
     Run {
@@ -92,12 +98,21 @@ pub fn find_config(explicit: Option<&Path>, dir: &Path) -> Option<PathBuf> {
     }
 }
 
-/// `tracing` filter directive for a verbosity count.
-pub fn log_directive(verbose: u8) -> &'static str {
+/// `tracing` filter directive for a verbosity count. With progress bars, the
+/// line logged for each batch is left out, unless more logging is asked for.
+pub fn log_directive(verbose: u8, progress: bool) -> &'static str {
     match verbose {
+        0 if progress => "warn,telegram_dl=info,telegram_dl::pipeline=warn",
         0 => "warn,telegram_dl=info",
         1 => "info,telegram_dl=debug",
         _ => "debug,telegram_dl=trace",
+    }
+}
+
+impl Cli {
+    /// Whether this run draws progress bars.
+    pub fn shows_progress(&self) -> bool {
+        matches!(self.command, Command::Backfill { progress: true, .. })
     }
 }
 
@@ -112,8 +127,10 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Login => do_login(&config).await,
         Command::Chats => do_chats(&config).await,
         Command::Select => do_select(&config, settings, config_path).await,
-        Command::Backfill { chat } => sync(&config, out, Mode::Backfill, chat).await,
-        Command::Run { chat } => sync(&config, out, Mode::Follow, chat).await,
+        Command::Backfill { chat, progress } => {
+            sync(&config, out, Mode::Backfill, chat, progress).await
+        }
+        Command::Run { chat } => sync(&config, out, Mode::Follow, chat, false).await,
         Command::Status => do_status(&out).await,
     }
 }
@@ -235,16 +252,24 @@ async fn do_status(out: &Path) -> anyhow::Result<()> {
 
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
-    eprintln!(
-        "Stopping... (work in progress is safe to interrupt; press Ctrl-C again to quit immediately)"
-    );
+    above_bars(|| {
+        eprintln!(
+            "Stopping... (work in progress is safe to interrupt; press Ctrl-C again to quit immediately)"
+        )
+    });
     tokio::spawn(async {
         let _ = tokio::signal::ctrl_c().await;
         std::process::exit(130);
     });
 }
 
-async fn sync(config: &Config, out: PathBuf, mode: Mode, chats: Vec<String>) -> anyhow::Result<()> {
+async fn sync(
+    config: &Config,
+    out: PathBuf,
+    mode: Mode,
+    chats: Vec<String>,
+    progress: bool,
+) -> anyhow::Result<()> {
     let creds = credentials(config)?;
     let mut connected = connect(&creds, &session_path(config)?).await?;
     connected.require_authorized().await?;
@@ -266,17 +291,27 @@ async fn sync(config: &Config, out: PathBuf, mode: Mode, chats: Vec<String>) -> 
     });
     let sink = FileSink::open(&out).await?;
     let store = CheckpointStore::load(out.join("state").join("checkpoint.json"))?;
-    let source = ChatSource::new(api, mode, store.snapshot())
+    let mut source = ChatSource::new(api, mode, store.snapshot())
         .with_pacer(Pacer::per_second(config.rate.requests_per_second)?)
         .with_filter(filter)
         .with_index(sink.index().clone())
         .with_batch_size(config.rate.batch_size);
+    let tracker = progress.then(Tracker::default);
+    if let Some(tracker) = &tracker {
+        source = source.with_progress(tracker.clone());
+    }
+    let index = sink.index().clone();
+    let sink = ProgressSink::new(sink, index, tracker.clone());
     let mut pipeline = Pipeline::new(source, sink, store, Retrier::new(config.retry_policy()));
 
     if mode == Mode::Follow {
         eprintln!("Following live updates. Press Ctrl-C to stop.");
     }
+    let display = tracker.map(Display::start);
     let result = pipeline.run(shutdown_signal()).await;
+    if let Some(display) = display {
+        display.stop();
+    }
     let stats = pipeline.source.stats();
     connected.shutdown().await;
 
@@ -336,7 +371,7 @@ mod tests {
         let cli = parse(&[
             "backfill", "--chat", "@news", "--chat", "-1001234", "-vv", "--out", "/tmp/x",
         ]);
-        let Command::Backfill { chat } = cli.command else {
+        let Command::Backfill { chat, .. } = cli.command else {
             panic!()
         };
         assert_eq!(chat, ["@news", "-1001234"]);
@@ -366,9 +401,21 @@ mod tests {
     }
 
     #[test]
+    fn progress_is_off_unless_asked_for() {
+        assert!(!parse(&["backfill"]).shows_progress());
+        assert!(parse(&["backfill", "--progress"]).shows_progress());
+        assert!(parse(&["backfill", "--progress", "--chat", "-5"]).shows_progress());
+        assert!(Cli::try_parse_from(["telegram-dl", "status", "--progress"]).is_err());
+    }
+
+    #[test]
     fn verbosity_maps_to_a_log_filter() {
-        assert!(log_directive(0).contains("telegram_dl=info"));
-        assert!(log_directive(1).contains("debug"));
-        assert!(log_directive(5).contains("trace"));
+        assert!(log_directive(0, false).contains("telegram_dl=info"));
+        assert!(!log_directive(0, false).contains("pipeline"));
+        assert!(log_directive(1, false).contains("debug"));
+        assert!(log_directive(5, false).contains("trace"));
+        // The bars replace the line per batch, not warnings or -v.
+        assert!(log_directive(0, true).contains("telegram_dl::pipeline=warn"));
+        assert!(!log_directive(1, true).contains("pipeline"));
     }
 }

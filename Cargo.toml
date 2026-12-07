@@ -30,6 +30,8 @@ tracing = "0.1"
 rand = "0.9"
 sha2 = "0.10"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
+indicatif = "0.18"
+unicode-width = "0.2"
 
 [lints.rust]
 unsafe_code = "forbid"

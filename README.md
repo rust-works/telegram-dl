@@ -51,13 +51,40 @@ telegram-dl chats
 | `login` | Interactive phone / code / 2FA login; writes the session. |
 | `chats` | Lists your dialogs with their ids. |
 | `select` | Terminal UI to tick the chats to back-fill; see below. |
-| `backfill [--chat X]` | Pulls history, then stops. Resumable: kill it at any point and run it again. |
+| `backfill [--chat X] [--progress]` | Pulls history, then stops. Resumable: kill it at any point and run it again. |
 | `run [--chat X]` | Back-fills anything missing, then follows live updates until Ctrl-C. |
 | `status` | Per-chat progress and counts, from local state only (no network). |
 
 `--chat` takes a dialog id, an `@username` or a title, and can be repeated. Channels and
 supergroups have ids like `-1001234567890`; the bare id (`1234567890`) matches too. Global
 flags: `--config`, `--out`, `-v` / `-vv` for more logging.
+
+### Progress bars
+
+```bash
+telegram-dl backfill --progress
+```
+
+This shows a bar for each chat, and one overall, instead of logging each batch:
+
+```
+Family               [█████████░░░░░░░]   61%  12,400 / 20,300  downloading
+Mum                  [████████████████]  done  3,120
+Book Club            [░░░░░░░░░░░░░░░░]    0%  0 / 8,750  waiting
+Overall              [███████░░░░░░░░░]   48%  15,520 / 32,170  1/3 done
+```
+
+- The figures are **messages**, not bytes: Telegram does not say how big a chat's attachments
+  are, so a bar crawls through media and races through text. `working 45s` means nothing has
+  been saved for that long, usually because large files are downloading.
+- The totals are Telegram's own counts and can be inexact. A chat shows `done` when its
+  history has been walked to the end, not when it reaches 100%.
+- Asking for each chat's size costs one extra request per chat, made alongside the first
+  downloads. `?` means a chat has not been counted yet.
+- Warnings, such as a rate-limit wait, still appear above the bars. `-v` brings back the
+  per-batch logging too.
+- With many chats, the bars around the current one are shown. When output is not a terminal,
+  an overall line is logged now and then instead.
 
 ### Choosing chats
 

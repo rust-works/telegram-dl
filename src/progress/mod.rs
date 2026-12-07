@@ -4,6 +4,9 @@
 //! each holds, and which one it is working on. The sink side records how many
 //! are durably archived. Nothing here affects what gets downloaded.
 
+pub mod display;
+pub mod view;
+
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
