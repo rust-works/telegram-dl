@@ -109,6 +109,9 @@ pass silently. Secrets are never read from either file.
     events-YYYY-MM-DD.ndjson     one event per line, one file per UTC day
     chat.json                    id, title, type, first and last seen
   media/<chat_id>/<msg_id>-<name>
+  by-name/<title> (<chat_id>)/   links with readable names
+    events -> ../../chats/<chat_id>
+    media  -> ../../media/<chat_id>
   state/
     checkpoint.json              per-chat progress
     index.sqlite                 (chat_id, msg_id) lookup, used for dedupe and deletes
@@ -117,6 +120,11 @@ pass silently. Secrets are never read from either file.
 `chat_id` is Telegram's Bot API dialog id: positive for users, negative for groups, and
 `-100<id>` for channels and supergroups. A message lands in the file for its own date, an
 edit in the file for its edit date, and a delete in the file for the day it was observed.
+
+`by-name/` is for browsing. `backfill` and `run` create it, add chats already in the archive
+when they start, and follow renames. It holds only relative symbolic links, so the archive can
+be moved and `by-name/` deleted at any time. Macs and Linux only. Use the id folders in
+scripts, because their names never change.
 
 ### Event schema (version 1)
 

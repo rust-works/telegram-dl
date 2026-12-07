@@ -6,6 +6,7 @@
 //!     events-YYYY-MM-DD.ndjson   one event per line, daily files by UTC date
 //!     chat.json                  id, title, type, first/last seen
 //!   media/<chat_id>/...          written by the source
+//!   by-name/                     links named by chat title, see `links`
 //!   state/
 //!     checkpoint.json
 //!     index.sqlite
@@ -24,7 +25,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::{Sink, SinkError, WriteReport};
+use super::{Sink, SinkError, WriteReport, links};
 use crate::event::{DedupeKey, Event};
 use crate::index::{Index, IndexError};
 
@@ -80,6 +81,8 @@ impl FileSink {
         let out = out.into();
         fs::create_dir_all(state_dir(&out))?;
         let index = Index::open(state_dir(&out).join("index.sqlite")).await?;
+        // Covers chats archived earlier that may get nothing new this run.
+        links::link_all(&out);
         Ok(Self::with_index(out, index))
     }
 
@@ -153,7 +156,7 @@ impl FileSink {
             });
     }
 
-    fn write_chat_json(&self, touched: &ChatInfo) -> Result<(), SinkError> {
+    fn write_chat_json(&self, touched: &ChatInfo) -> Result<ChatInfo, SinkError> {
         let path = self.chat_dir(touched.id).join("chat.json");
         let mut info = touched.clone();
         if let Ok(text) = fs::read_to_string(&path)
@@ -173,7 +176,7 @@ impl FileSink {
             file.sync_all()?;
         }
         fs::rename(&tmp, &path)?;
-        Ok(())
+        Ok(info)
     }
 }
 
@@ -278,7 +281,8 @@ impl Sink for FileSink {
         self.index.record(&self.unflushed).await?;
         // 3. Chat metadata is best-effort and rewritten atomically.
         for info in self.touched.values() {
-            self.write_chat_json(info)?;
+            let merged = self.write_chat_json(info)?;
+            links::link_or_warn(&self.out, &merged);
         }
         self.open.clear();
         self.unflushed.clear();
@@ -309,6 +313,42 @@ mod tests {
 
     async fn sink(dir: &Path) -> FileSink {
         FileSink::open(dir).await.unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn chats_are_linked_by_title_on_flush_and_when_reopened() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = sink(dir.path()).await;
+        let mut titled = message(7, 1);
+        titled.chat_title = Some("Family".to_string());
+        first.write(&[Event::Message(titled)]).await.unwrap();
+        first.flush().await.unwrap();
+        let link = dir.path().join("by-name/Family (7)/events");
+        assert!(link.join("events-2026-01-02.ndjson").is_file());
+
+        // An event without a title keeps the name the chat already has.
+        first.write(&[delete_event(7, &[1])]).await.unwrap();
+        first.flush().await.unwrap();
+        assert!(link.join("chat.json").is_file());
+        assert!(!dir.path().join("by-name/untitled (7)").exists());
+        drop(first);
+
+        // An archive made before there were links gets them when opened.
+        fs::remove_dir_all(dir.path().join("by-name")).unwrap();
+        let _second = sink(dir.path()).await;
+        assert!(link.join("chat.json").is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_that_cannot_be_made_does_not_fail_the_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("by-name"), "in the way").unwrap();
+        let mut sink = sink(dir.path()).await;
+        sink.write(&[message_event(7, 1)]).await.unwrap();
+        sink.flush().await.unwrap();
+        assert!(sink.events_path(7, date(2026, 1, 2)).is_file());
     }
 
     #[tokio::test]

@@ -3,6 +3,7 @@
 use crate::event::Event;
 
 pub mod file;
+pub mod links;
 
 pub use file::FileSink;
 
