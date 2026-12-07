@@ -85,6 +85,8 @@ Overall              [███████░░░░░░░░░]   48%  1
   per-batch logging too.
 - With many chats, the bars around the current one are shown. When output is not a terminal,
   an overall line is logged now and then instead.
+- The totals are saved, so afterwards `telegram-dl status` shows how much of each unfinished
+  chat is archived, without connecting.
 
 ### Choosing chats
 

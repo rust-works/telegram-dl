@@ -26,6 +26,8 @@ pub struct ChatStatus {
     pub checkpoint: Option<ChatCheckpoint>,
     pub counts: Counts,
     pub pending_media: usize,
+    /// Messages Telegram reported at the last `backfill --progress`.
+    pub total: Option<u64>,
 }
 
 pub async fn collect(out: &Path) -> Result<Vec<ChatStatus>, StatusError> {
@@ -56,6 +58,7 @@ pub async fn collect(out: &Path) -> Result<Vec<ChatStatus>, StatusError> {
             checkpoint: checkpoints.get(chat_id).cloned(),
             counts: index.counts(chat_id).await?,
             pending_media: pending.iter().filter(|(c, _)| *c == chat_id).count(),
+            total: index.total(chat_id).await?,
         });
     }
     Ok(chats)
@@ -79,6 +82,18 @@ fn describe(cp: &Option<ChatCheckpoint>) -> String {
     format!("{state}, {span}")
 }
 
+/// How much of an unfinished chat is archived, if its size is known.
+fn share_archived(chat: &ChatStatus) -> Option<String> {
+    let finished = chat
+        .checkpoint
+        .as_ref()
+        .is_some_and(|cp| cp.backfill_complete && cp.catch_up.is_none());
+    let total = chat.total.filter(|&t| t > 0 && !finished)?;
+    // Never 100% while unfinished: the count can be stale or inexact.
+    let percent = (chat.counts.messages as u128 * 100 / total as u128).min(99);
+    Some(format!("about {percent}% of {total} messages"))
+}
+
 pub fn render(chats: &[ChatStatus]) -> String {
     if chats.is_empty() {
         return "The archive is empty.\n".to_string();
@@ -88,7 +103,11 @@ pub fn render(chats: &[ChatStatus]) -> String {
     for chat in chats {
         let title = chat.title.as_deref().unwrap_or("(untitled)");
         let _ = writeln!(out, "{}  {title}", chat.chat_id);
-        let _ = writeln!(out, "    {}", describe(&chat.checkpoint));
+        let _ = write!(out, "    {}", describe(&chat.checkpoint));
+        if let Some(share) = share_archived(chat) {
+            let _ = write!(out, "; {share}");
+        }
+        out.push('\n');
         let _ = write!(
             out,
             "    {} messages, {} edits, {} deletes",
@@ -173,6 +192,9 @@ mod tests {
             ),
         ]);
         store.save().unwrap();
+        // 7 is finished; 8 is not, with one of four messages archived.
+        sink.index().set_total(7, 40).await.unwrap();
+        sink.index().set_total(8, 4).await.unwrap();
         drop(sink);
 
         let chats = collect(dir.path()).await.unwrap();
@@ -191,12 +213,36 @@ mod tests {
 
         let text = render(&chats);
         assert!(text.contains("complete, ids 1..4"), "{text}");
-        assert!(text.contains("catching up"), "{text}");
+        assert!(
+            text.contains("catching up, ids 1..1; about 25% of 4 messages"),
+            "{text}"
+        );
+        assert!(text.contains("complete, ids 1..4\n"), "{text}");
         assert!(text.contains("1 downloads to retry"), "{text}");
         assert!(
             text.contains("2 chats: 5 messages, 1 edits, 1 deletes"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn an_unfinished_chat_is_never_shown_as_wholly_archived() {
+        let mut chat = ChatStatus {
+            chat_id: 1,
+            title: None,
+            checkpoint: None,
+            counts: Counts {
+                messages: 12,
+                ..Counts::default()
+            },
+            pending_media: 0,
+            total: Some(10),
+        };
+        assert_eq!(share_archived(&chat).unwrap(), "about 99% of 10 messages");
+        chat.total = Some(0);
+        assert_eq!(share_archived(&chat), None);
+        chat.total = None;
+        assert_eq!(share_archived(&chat), None);
     }
 
     #[test]
