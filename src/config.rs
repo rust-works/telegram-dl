@@ -267,6 +267,11 @@ impl Config {
         policy
     }
 
+    /// Where to write, with a leading `~` expanded.
+    pub fn output_dir(&self) -> PathBuf {
+        expand_home(&self.output.dir)
+    }
+
     pub fn credentials_dir(&self) -> Option<PathBuf> {
         self.telegram
             .credentials_dir

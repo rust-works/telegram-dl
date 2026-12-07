@@ -91,6 +91,23 @@ fn status_on_a_missing_archive_fails_with_a_clear_message_and_creates_nothing() 
 }
 
 #[test]
+fn a_tilde_in_the_output_directory_means_home() {
+    let home = tempfile::tempdir().unwrap();
+    let work = home.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(
+        work.join("telegram-dl.toml"),
+        "[output]\ndir = \"~/archive\"\n",
+    )
+    .unwrap();
+    // `status` names the directory it looked in when there is no archive.
+    let out = run(bin(home.path()).current_dir(&work).arg("status"));
+    let err = text(&out.stderr);
+    let expected = home.path().join("archive");
+    assert!(err.contains(&expected.display().to_string()), "{err}");
+}
+
+#[test]
 fn commands_that_need_telegram_explain_missing_credentials() {
     let home = tempfile::tempdir().unwrap();
     for command in ["login", "chats", "backfill", "run"] {

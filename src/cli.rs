@@ -99,7 +99,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     let cwd = std::env::current_dir().context("cannot determine the current directory")?;
     let config_path = find_config(cli.config.as_deref(), &cwd);
     let config = Config::load(config_path.as_deref())?;
-    let out = cli.out.clone().unwrap_or_else(|| config.output.dir.clone());
+    let out = cli.out.clone().unwrap_or_else(|| config.output_dir());
 
     match cli.command {
         Command::Login => do_login(&config).await,
