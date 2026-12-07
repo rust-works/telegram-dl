@@ -43,6 +43,10 @@ pub trait TelegramApi: Send {
         limit: usize,
     ) -> impl Future<Output = Result<Vec<Message>, SourceError>> + Send;
 
+    /// How many messages Telegram says a chat holds. Used only to show
+    /// progress, and may be inexact.
+    fn count(&mut self, chat_id: i64) -> impl Future<Output = Result<u64, SourceError>> + Send;
+
     /// Fetch specific messages again (used to retry failed downloads). A
     /// message that no longer exists is `None`.
     fn messages(

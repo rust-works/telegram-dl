@@ -75,7 +75,11 @@ impl Index {
                  chat_id INTEGER NOT NULL,
                  msg_id  INTEGER NOT NULL,
                  PRIMARY KEY (chat_id, msg_id)
-             ) WITHOUT ROWID;",
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS totals (
+                 chat_id INTEGER PRIMARY KEY,
+                 total   INTEGER NOT NULL
+             );",
         )
         .await?;
         Ok(Self { conn })
@@ -196,6 +200,33 @@ impl Index {
         Ok(pending)
     }
 
+    /// Remember how many messages Telegram last said a chat holds, so progress
+    /// can be shown without connecting.
+    pub async fn set_total(&self, chat_id: i64, total: u64) -> Result<(), IndexError> {
+        let total = i64::try_from(total).unwrap_or(i64::MAX);
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO totals (chat_id, total) VALUES (?1, ?2)",
+                params![chat_id, total],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn total(&self, chat_id: i64) -> Result<Option<u64>, IndexError> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT total FROM totals WHERE chat_id = ?1",
+                params![chat_id],
+            )
+            .await?;
+        Ok(match rows.next().await? {
+            Some(row) => Some(row.get::<i64>(0)? as u64),
+            None => None,
+        })
+    }
+
     /// Stored event counts for one chat.
     pub async fn counts(&self, chat_id: i64) -> Result<Counts, IndexError> {
         let mut rows = self
@@ -243,6 +274,15 @@ mod tests {
 
     async fn index() -> Index {
         Index::open_in_memory().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_latest_total_of_a_chat_is_kept() {
+        let index = index().await;
+        assert_eq!(index.total(-5).await.unwrap(), None);
+        index.set_total(-5, 10).await.unwrap();
+        index.set_total(-5, 12).await.unwrap();
+        assert_eq!(index.total(-5).await.unwrap(), Some(12));
     }
 
     #[tokio::test]

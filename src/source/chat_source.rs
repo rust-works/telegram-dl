@@ -28,6 +28,7 @@ use super::{Batch, Source, SourceError};
 use crate::backoff::Pacer;
 use crate::event::{AttachmentStatus, Delete, Event, MediaUpdate, SchemaVersion};
 use crate::index::Index;
+use crate::progress::{self, State, Tracker};
 use crate::state::{CatchUp, ChatCheckpoint};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +93,9 @@ pub struct ChatSource<A> {
     chat_queue: VecDeque<i64>,
     walk: Option<Walk>,
     live_dirty: bool,
+    progress: Option<Tracker>,
+    /// Chats whose size has not been asked for yet.
+    count_queue: VecDeque<i64>,
     stats: Stats,
 }
 
@@ -113,6 +117,8 @@ impl<A: TelegramApi> ChatSource<A> {
             chat_queue: VecDeque::new(),
             walk: None,
             live_dirty: false,
+            progress: None,
+            count_queue: VecDeque::new(),
             stats: Stats::default(),
         }
     }
@@ -131,6 +137,12 @@ impl<A: TelegramApi> ChatSource<A> {
     /// arrive without a chat id.
     pub fn with_index(mut self, index: Index) -> Self {
         self.index = Some(index);
+        self
+    }
+
+    /// Report progress. This costs one extra request per chat, to learn its size.
+    pub fn with_progress(mut self, tracker: Tracker) -> Self {
+        self.progress = Some(tracker);
         self
     }
 
@@ -181,8 +193,71 @@ impl<A: TelegramApi> ChatSource<A> {
                 self.media_queue.push_back((chat_id, chunk.to_vec()));
             }
         }
+        self.start_progress().await?;
         self.phase = Phase::Media;
         Ok(())
+    }
+
+    async fn start_progress(&mut self) -> Result<(), SourceError> {
+        let Some(tracker) = &self.progress else {
+            return Ok(());
+        };
+        let mut chats = Vec::with_capacity(self.selected.len());
+        for &id in &self.selected {
+            let archived = match &self.index {
+                Some(index) => {
+                    index
+                        .counts(id)
+                        .await
+                        .map_err(|e| SourceError::Fatal(e.to_string()))?
+                        .messages
+                }
+                None => 0,
+            };
+            chats.push(progress::Chat {
+                id,
+                title: self.dialogs.get(&id).and_then(|d| d.title.clone()),
+                total: None,
+                archived,
+                state: State::Waiting,
+            });
+        }
+        tracker.start(chats);
+        self.count_queue = self.selected.iter().copied().collect();
+        Ok(())
+    }
+
+    /// Ask for the size of one more chat. Done one at a time between history
+    /// requests, so a long chat list does not delay the first download.
+    async fn count_next(&mut self) -> Result<(), SourceError> {
+        let Some(&chat_id) = self.count_queue.front() else {
+            return Ok(());
+        };
+        self.pacer.wait().await;
+        match self.api.count(chat_id).await {
+            Ok(total) => {
+                if let Some(tracker) = &self.progress {
+                    tracker.set_total(chat_id, total);
+                }
+                if let Some(index) = &self.index
+                    && let Err(error) = index.set_total(chat_id, total).await
+                {
+                    tracing::debug!(chat_id, %error, "cannot save the chat size");
+                }
+            }
+            // These must be waited out, so let the pipeline handle them.
+            Err(e @ (SourceError::FloodWait { .. } | SourceError::Transient(_))) => return Err(e),
+            // Not knowing a size only costs the percentage.
+            Err(error) => tracing::debug!(chat_id, %error, "cannot count messages"),
+        }
+        self.count_queue.pop_front();
+        Ok(())
+    }
+
+    fn mark(&self, chat_id: i64, state: State) {
+        if let Some(tracker) = &self.progress {
+            tracker.set_state(chat_id, state);
+        }
     }
 
     /// Retry attachments whose download failed on an earlier run.
@@ -275,6 +350,11 @@ impl<A: TelegramApi> ChatSource<A> {
                         (Mode::Follow, _) => self.phase = Phase::Live,
                         (Mode::Backfill, _) => self.phase = Phase::Done,
                     }
+                    if matches!(self.phase, Phase::Live | Phase::Done)
+                        && let Some(tracker) = &self.progress
+                    {
+                        tracker.finish();
+                    }
                     return Ok(None);
                 };
                 let walk = self.plan(chat_id);
@@ -283,6 +363,8 @@ impl<A: TelegramApi> ChatSource<A> {
             }
         };
 
+        self.mark(walk.chat_id, State::Active);
+        self.count_next().await?;
         self.pacer.wait().await;
         let mut msgs = match self
             .api
@@ -292,6 +374,7 @@ impl<A: TelegramApi> ChatSource<A> {
             Ok(msgs) => msgs,
             Err(SourceError::ChatUnavailable(reason)) => {
                 tracing::warn!(chat_id = walk.chat_id, %reason, "skipping unavailable chat");
+                self.mark(walk.chat_id, State::Skipped);
                 self.stats.skipped_chats += 1;
                 self.walk = None;
                 return Ok(None);
@@ -352,6 +435,9 @@ impl<A: TelegramApi> ChatSource<A> {
         }
 
         self.walk = next_walk;
+        if next_walk.is_none() {
+            self.mark(walk.chat_id, State::Done);
+        }
         msgs.reverse(); // oldest first within the batch
         let events: Vec<Event> = msgs.into_iter().map(plain_message).collect();
         if events.is_empty() && before.as_ref() == Some(&cp) {

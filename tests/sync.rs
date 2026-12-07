@@ -10,6 +10,7 @@ use std::time::Duration;
 use common::{checkpoint_path, count_messages, msg_ids_in, read_all, retrier};
 use telegram_dl::event::{AttachmentStatus, Event};
 use telegram_dl::pipeline::{Pipeline, Summary};
+use telegram_dl::progress::{ProgressSink, Snapshot, State, Tracker};
 use telegram_dl::sink::FileSink;
 use telegram_dl::source::{ChatFilter, ChatSource, LiveUpdate, Mode, SourceError};
 use telegram_dl::state::CheckpointStore;
@@ -591,4 +592,107 @@ async fn retrying_a_failed_download_in_a_chat_that_became_unreadable_does_not_ab
     // It stays pending, to be tried again if access returns.
     let sink = FileSink::open(dir.path()).await.unwrap();
     assert_eq!(sink.index().pending_media().await.unwrap(), vec![(CHAT, 2)]);
+}
+
+/// A back-fill that reports progress, as `backfill --progress` runs it.
+async fn tracked_backfill(out: &Path, api: FakeApi) -> (Snapshot, ChatSource<FakeApi>) {
+    let tracker = Tracker::default();
+    let sink = FileSink::open(out).await.unwrap();
+    let index = sink.index().clone();
+    let source = source(api, out, Mode::Backfill, index.clone()).with_progress(tracker.clone());
+    let sink = ProgressSink::new(sink, index, Some(tracker.clone()));
+    let store = CheckpointStore::load(checkpoint_path(out)).unwrap();
+    let mut pipeline = Pipeline::new(source, sink, store, retrier());
+    pipeline.run(std::future::pending()).await.unwrap();
+    (tracker.snapshot(), pipeline.source)
+}
+
+/// `(chat, total, archived, state)` for each chat of a snapshot.
+fn rows(snapshot: &Snapshot) -> Vec<(i64, Option<u64>, u64, State)> {
+    snapshot
+        .chats
+        .iter()
+        .map(|c| (c.id, c.total, c.archived, c.state))
+        .collect()
+}
+
+#[tokio::test]
+async fn progress_ends_with_every_chat_counted_and_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = FakeApi::default()
+        .with_chat(CHAT, "Friends", 250)
+        .with_chat(OTHER, "Work", 3);
+    let (snapshot, source) = tracked_backfill(dir.path(), api).await;
+
+    assert!(snapshot.finished);
+    assert_eq!(
+        rows(&snapshot),
+        [
+            (CHAT, Some(250), 250, State::Done),
+            (OTHER, Some(3), 3, State::Done),
+        ]
+    );
+    assert_eq!(snapshot.chats[0].title.as_deref(), Some("Friends"));
+    // One extra request per chat, and no more.
+    assert_eq!(source.api().count_calls, [CHAT, OTHER]);
+}
+
+#[tokio::test]
+async fn nothing_is_counted_unless_progress_is_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = FakeApi::default().with_chat(CHAT, "Friends", 30);
+    let (_, source) = backfill(dir.path(), api).await;
+    assert!(source.api().count_calls.is_empty());
+}
+
+#[tokio::test]
+async fn progress_starts_from_what_is_already_archived() {
+    let dir = tempfile::tempdir().unwrap();
+    backfill(
+        dir.path(),
+        FakeApi::default().with_chat(CHAT, "Friends", 30),
+    )
+    .await;
+    // Nothing new: no batch is written, yet the archive is still reported.
+    let api = FakeApi::default().with_chat(CHAT, "Friends", 30);
+    let (snapshot, _) = tracked_backfill(dir.path(), api).await;
+    assert_eq!(rows(&snapshot), [(CHAT, Some(30), 30, State::Done)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flood_wait_while_counting_is_waited_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut api = FakeApi::default().with_chat(CHAT, "Friends", 30);
+    api.count_failures
+        .insert(1, SourceError::FloodWait { seconds: 40 });
+    let started = Instant::now();
+    let (snapshot, source) = tracked_backfill(dir.path(), api).await;
+
+    assert!(started.elapsed() >= Duration::from_secs(40));
+    assert_eq!(source.api().count_calls, [CHAT, CHAT]);
+    assert_eq!(rows(&snapshot), [(CHAT, Some(30), 30, State::Done)]);
+    assert_eq!(msg_ids_in(&read_all(dir.path()), CHAT), range(30));
+}
+
+#[tokio::test]
+async fn a_count_that_fails_costs_only_the_percentage() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut api = FakeApi::default().with_chat(CHAT, "Friends", 30);
+    api.count_failures
+        .insert(1, SourceError::Fatal("no".into()));
+    let (snapshot, _) = tracked_backfill(dir.path(), api).await;
+    assert_eq!(rows(&snapshot), [(CHAT, None, 30, State::Done)]);
+}
+
+#[tokio::test]
+async fn an_unreadable_chat_shows_as_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut api = FakeApi::default()
+        .with_chat(CHAT, "Friends", 30)
+        .with_chat(OTHER, "Work", 3);
+    api.history_failures
+        .insert(1, SourceError::ChatUnavailable("kicked".into()));
+    let (snapshot, _) = tracked_backfill(dir.path(), api).await;
+    let states: Vec<State> = snapshot.chats.iter().map(|c| c.state).collect();
+    assert_eq!(states, [State::Skipped, State::Done]);
 }

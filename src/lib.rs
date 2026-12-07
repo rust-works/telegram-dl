@@ -16,6 +16,7 @@ pub mod index;
 pub mod media;
 pub mod picker;
 pub mod pipeline;
+pub mod progress;
 pub mod sink;
 pub mod source;
 pub mod state;

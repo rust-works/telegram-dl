@@ -574,6 +574,13 @@ impl TelegramApi for GrammersApi {
         Ok(messages)
     }
 
+    async fn count(&mut self, chat_id: i64) -> Result<u64, SourceError> {
+        let peer = self.peer(chat_id)?;
+        let mut iter = self.client.iter_messages(peer);
+        let total = iter.total().await.map_err(|e| classify(&e))?;
+        Ok(total as u64)
+    }
+
     async fn messages(
         &mut self,
         chat_id: i64,

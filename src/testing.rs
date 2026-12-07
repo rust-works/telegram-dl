@@ -223,6 +223,10 @@ pub struct FakeApi {
     pub messages_calls: usize,
     /// Fail the nth `messages` call (1-based) once with this error.
     pub messages_failures: BTreeMap<usize, SourceError>,
+    /// Chats `count` was asked about, in order.
+    pub count_calls: Vec<i64>,
+    /// Fail the nth `count` call (1-based) once with this error.
+    pub count_failures: BTreeMap<usize, SourceError>,
     /// How many times `commit_updates` ran.
     pub commits: usize,
     /// Updates handed out by `next_update` so far.
@@ -289,6 +293,14 @@ impl TelegramApi for FakeApi {
             .take(limit)
             .map(|(_, m)| m.clone())
             .collect())
+    }
+
+    async fn count(&mut self, chat_id: i64) -> Result<u64, SourceError> {
+        self.count_calls.push(chat_id);
+        if let Some(err) = self.count_failures.remove(&self.count_calls.len()) {
+            return Err(err);
+        }
+        Ok(self.history.get(&chat_id).map_or(0, |c| c.len()) as u64)
     }
 
     async fn messages(
